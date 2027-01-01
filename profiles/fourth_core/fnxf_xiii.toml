@@ -1,0 +1,5 @@
+# Optional. Only for a HOME menu forwarder whose NPDM allows cores 0 to 3 (see IMPROVEMENTS.md, "Fourth core").
+# Without one, do not use this file. If you already have a fnxf_xiii.toml, add these lines to it.
+switch_audio_thread_cores = 8
+switch_guest_thread_cores = "829E0338:4,82795650:E,82793F78:F"
+fnxf_xiii_job_split = true

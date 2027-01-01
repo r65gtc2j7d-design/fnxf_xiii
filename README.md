@@ -6,6 +6,7 @@ picture settings. The port itself is the work of recomp-nx. The changes of this 
 
 > **Everything was tested in chapter 1 only, on one console.** Chapter 8 and other busy scenes still need checking.
 
+- **[How to install](INSTALL.md)**
 - [Gains](#performance)
 - [Recommended profiles](#recommended-profiles)
 - [Main optimizations](#main-optimizations)
@@ -73,6 +74,8 @@ Both in handheld mode at 1280x720, MSAA 2x, dynamic resolution off, without over
 
 With frame generation the game still computes 30 images per second, and about 17 ms of delay is added (estimated). In fights about 5 % of the images go
 over the GPU limit, so some judder remains when the camera turns fast or a fight starts.
+
+Ready-made settings files for both are in [`profiles`](profiles).
 
 ### Main optimizations
 
