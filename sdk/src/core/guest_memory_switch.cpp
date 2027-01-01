@@ -16,6 +16,21 @@
 #include <mutex>
 #include <vector>
 
+#include <rex/cvar.h>
+
+// fnxf_xiii (2026-12-28): the idea and the fix are renut-nx 1.0.2's (banjo_window_blocks), taken from FFXIII-2-NX
+// (BlackDes1, ffns_window_blocks), GPL-3.0; here the shadows' reservation is aligned too.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_window_blocks, true, "Memory",
+                    "Switch: the guest memory window and its shadows start on a 2 MB boundary, so the kernel can map "
+                    "them with 2 MB blocks instead of 4 KB pages (fewer TLB misses). Same bytes at another address")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fnxf_xiii (2026-12-28): declared here so the key is known; sdk/src/ui/switch_code_blocks.cpp, a constructor that runs
+// before the cvars, reads it from fnxf_xiii.toml itself.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_code_blocks, true, "Memory",
+                    "Switch: the NRO's code and read-only data on 2 MB blocks (about 48 MB of heap; read from "
+                    "fnxf_xiii.toml at start). Same code at the same addresses")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 
 constexpr size_t kPageSize  = 0x1000;
@@ -27,6 +42,17 @@ constexpr size_t kBlockSize = 0x200000;
 
 constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
 constexpr size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+
+/*
+ * fnxf_xiii (2026-12-28, fnxf_xiii_window_blocks): room for `size` bytes that starts on a 2 MB boundary. The second
+ * argument of virtmemFindAslr / virtmemFindCodeMemory is a guard, not an alignment: they return any 4 KB page, so the
+ * kernel had to map the game's memory with 4 KB pages. 2 MB more is asked for and the start rounded up. Called with
+ * the virtmem lock held.
+ */
+uint8_t* FindOnBlock(void* (*find)(size_t, size_t), size_t size) {
+    void* const raw = find(size + kBlockSize, kBlockSize);
+    return raw ? reinterpret_cast<uint8_t*>(AlignUp(reinterpret_cast<size_t>(raw), kBlockSize)) : nullptr;
+}
 
 /* A committed chunk: heap backing, its code alias (the shadow), and the span of the mapping it covers. */
 struct Chunk {
@@ -409,8 +435,9 @@ uint8_t* RexGmInit(size_t size) {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.base) return s.base;
 
+    const bool blocks = REXCVAR_GET(fnxf_xiii_window_blocks);
     virtmemLock();
-    s.base = static_cast<uint8_t*>(virtmemFindAslr(size, kBlockSize));
+    s.base = blocks ? FindOnBlock(virtmemFindAslr, size) : static_cast<uint8_t*>(virtmemFindAslr(size, kBlockSize));
     if (s.base) s.reservation = virtmemAddReservation(s.base, size);
     virtmemUnlock();
 
@@ -425,7 +452,8 @@ uint8_t* RexGmInit(size_t size) {
      * chunk is committed). The 39-bit address space has it; without it the shadows are placed as before.
      */
     virtmemLock();
-    s.shadow_base = static_cast<uint8_t*>(virtmemFindCodeMemory(size, kBlockSize));
+    s.shadow_base = blocks ? FindOnBlock(virtmemFindCodeMemory, size)
+                           : static_cast<uint8_t*>(virtmemFindCodeMemory(size, kBlockSize));
     if (s.shadow_base) s.shadow_reservation = virtmemAddReservation(s.shadow_base, size);
     virtmemUnlock();
     if (!s.shadow_reservation) s.shadow_base = nullptr;

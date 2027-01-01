@@ -45,6 +45,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -76,6 +78,9 @@ Result __real_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nv
                                              u64 buffer_offset, u64 mapping_size, u64 input_offset, u64* offset);
 void __real_armDCacheClean(void* addr, size_t size);
 Result __real_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fence);
+Result __real_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence);
+Result __wrap_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 format, u32 usage, s32* buf,
+                              NvMultiFence* fence);
 Result __real_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 format, u32 usage, s32* buf,
                               NvMultiFence* fence);
 void __real_svcSleepThread(s64 nano);
@@ -1339,12 +1344,105 @@ Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size,
   return rc;
 }
 
+/*
+ * perf/exact-cpu (2026-12-29, fnxf_xiii_gpu_kind_cache): the memory kinds already set.
+ *
+ * dkImageInitialize sets the kind of the image's pages in its memory block's second mapping (nvAddressSpaceModify), a
+ * call to the driver of about half a millisecond, even when the pages have that kind already: an image made where one
+ * like it was. In the first fight Renut makes several render targets anew every frame (views of EDRAM the game switches
+ * between), 7 % of the render thread's time in that call. The kinds set are remembered by mapping, and a call that would
+ * set the kind every page of its range has is answered at once: it only rewrites the same page table entries. Whatever
+ * may change a mapping's kinds goes through this function: a new mapping (at a new or a reused address) forgets what was
+ * known there, and a call that fails forgets its range.
+ */
+extern "C" bool RexSwitchGpuKindCacheOn() __attribute__((weak));
+
+namespace {
+struct KindRange {
+  u64 end;
+  u32 kind;
+};
+std::mutex g_kind_mutex;
+std::map<u64, std::map<u64, KindRange>> g_kinds;  // the mapping's GPU address -> its ranges with a known kind, by start
+u64 g_kind_done = 0, g_kind_skipped = 0;
+
+// Every page of [from, to) is known to have this kind.
+bool KindKnown(const std::map<u64, KindRange>& ranges, u64 from, u64 to, u32 kind) {
+  auto it = ranges.upper_bound(from);
+  if (it == ranges.begin())
+    return false;
+  --it;
+  for (u64 at = from;; ++it) {
+    if (it == ranges.end() || it->first > at || it->second.end <= at || it->second.kind != kind)
+      return false;
+    at = it->second.end;
+    if (at >= to)
+      return true;
+  }
+}
+
+// Forgets [from, to): the ranges across its ends are cut.
+void ForgetKinds(std::map<u64, KindRange>& ranges, u64 from, u64 to) {
+  auto it = ranges.lower_bound(from);
+  if (it != ranges.begin()) {
+    auto before = std::prev(it);
+    if (before->second.end > from) {
+      const KindRange r = before->second;
+      before->second.end = from;
+      if (r.end > to)
+        ranges[to] = r;
+    }
+  }
+  it = ranges.lower_bound(from);
+  while (it != ranges.end() && it->first < to) {
+    const KindRange r = it->second;
+    it = ranges.erase(it);
+    if (r.end > to) {
+      ranges[to] = r;
+      break;
+    }
+  }
+}
+}  // namespace
+
+// Kinds set by the driver and calls saved since the last call (the [frames] line).
+extern "C" void RexSwitchGpuKindStats(uint64_t* done, uint64_t* skipped) {
+  std::lock_guard lock(g_kind_mutex);
+  *done = g_kind_done;
+  *skipped = g_kind_skipped;
+  g_kind_done = g_kind_skipped = 0;
+}
+
 Result __wrap_nvioctlNvhostAsGpu_MapBufferEx(u32 fd, u32 flags, u32 kind, u32 nvmap_handle, u32 page_size,
                                              u64 buffer_offset, u64 mapping_size, u64 input_offset, u64* offset) {
+  const bool modify = flags == NvMapBufferFlags_Modify;
+  const bool cache = RexSwitchGpuKindCacheOn && RexSwitchGpuKindCacheOn();
+  // Held over the driver's call: what is remembered is what the driver was told last.
+  std::lock_guard lock(g_kind_mutex);
+  if (modify && cache) {
+    if (auto it = g_kinds.find(input_offset);
+        it != g_kinds.end() && mapping_size && KindKnown(it->second, buffer_offset, buffer_offset + mapping_size, kind)) {
+      ++g_kind_skipped;
+      return 0;
+    }
+  }
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvioctlNvhostAsGpu_MapBufferEx(fd, flags, kind, nvmap_handle, page_size, buffer_offset,
                                                           mapping_size, input_offset, offset);
   Note(kMappingGpu, from, mapping_size);
+  if (modify) {
+    ++g_kind_done;
+    // Kept up to date with the option off too: fnxf_xiii_diag_ab_mask turns it off and on while the game runs, and a kind
+    // set meanwhile and not noted here would be taken for the one before.
+    auto& ranges = g_kinds[input_offset];
+    ForgetKinds(ranges, buffer_offset, buffer_offset + mapping_size);
+    if (R_SUCCEEDED(rc) && mapping_size)
+      ranges[buffer_offset] = {buffer_offset + mapping_size, kind};
+  } else {
+    g_kinds.erase(input_offset);
+    if (offset)
+      g_kinds.erase(*offset);
+  }
   return rc;
 }
 
@@ -1371,14 +1469,358 @@ std::atomic<unsigned> g_interval_swap{0};
 
 void RexSwitchPerfHitch(u64 start, u64 end);
 
+/*
+ * fnxf_xiii (2026-12-28, fnxf_xiii_async_present; from tw2de_nx / fnxf_xiii-2 by recomp-nx, GPL-3.0): the window's two binder calls off the presenting thread.
+ *
+ * nwindowQueueBuffer and the bqDequeueBuffer inside nwindowDequeueBuffer are binder transactions answered by the
+ * compositor's process: measured in another port at 1.40 and 1.33 ms a call (rex_profile.log's "window
+ * queue" / "dequeue buffer"), 2.7 ms a frame in which the renderer's feed thread, the frame's limit there, only
+ * waits. With the setting on, a helper thread makes them: the queue call returns at once, the helper queues the
+ * buffer and right away dequeues the next one, which the next nwindowDequeueBuffer call takes (waiting for the helper
+ * if it is not there yet). The same calls on the window in the same order (queue N, dequeue, queue N+1, ...), so the
+ * same buffers at the same vblanks; only the caller no longer waits for the answers. A dequeue that finds no free
+ * buffer blocks the helper as it blocked the caller, and the caller then waits at its next dequeue: the pacing at the
+ * frame cap is the same.
+ * RexSwitchPerfPresentQuiesce: before the swapchain lets go of the window (libnx refuses to release its buffers
+ * while one is dequeued), the buffer dequeued ahead is cancelled.
+ */
+struct AsyncPresent {
+  Mutex mutex = 0;
+  CondVar work = 0, done = 0;
+  Thread thread{};
+  std::atomic<int> state{0};  // 0 not asked yet, 1 on (the helper runs), -1 off
+  bool queue_pending = false; // a queue call the helper has not finished (the dequeue after it included)
+  NWindow* nw = nullptr;
+  s32 queue_slot = -1;
+  bool queue_has_fence = false;
+  NvMultiFence queue_fence{};
+  bool held = false;          // the dequeue made ahead, not yet taken by a caller
+  Result held_rc = 0;
+  s32 held_slot = -1;
+  NvMultiFence held_fence{};
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_present_ready): images whose queue call waits for the GPU to finish them, oldest
+  // first (the helper's own; 'waiting' is read by others under the mutex).
+  struct Job {
+    s32 slot;
+    bool has_fence;
+    NvMultiFence fence;
+    int kind;
+    u64 from;
+  } jobs[4] = {};
+  int waiting = 0;
+  int queue_kind = 0;
+  // fnxf_xiii_diag_shown: buffers taken as soon as the display gives them back (their fence then tells when they really left the
+  // screen; taken later, it has always passed).
+  struct Free {
+    s32 slot;
+    NvMultiFence fence;
+  } stock[2] = {};
+  int stocked = 0;
+  bool busy = false;  // the helper is out of the mutex
+  bool ahead_ok = false;  // every buffer is known to the window
+  bool stop = false;  // the window is being let go: none taken ahead
+};
+AsyncPresent g_async;
+
+// perf/exact-cpu (2026-12-31, frame generation): what the next queue call is for: 0 an ordinary image, 1 a generated one, 2 the
+// game's after it; + 4 it is given to the display only once the GPU has finished it.
+std::atomic<int> g_present_kind{0};
+
+// How long each image was on screen (fnxf_xiii_diag_shown): from one buffer the display gives back to the next, taken at once
+// (AsyncPresent::stock). (Their fences tell nothing: always passed by then, measured.) They come back in the order shown.
+struct ShownItem {
+  int kind;
+  u64 back;   // when the display gave it back
+  bool ahead; // taken at once: 'back' is that moment
+};
+struct Shown {
+  std::atomic<int> on{0};
+  Mutex mutex = 0;
+  CondVar cv = 0;
+  Thread thread{};
+  ShownItem ring[16] = {};
+  u32 head = 0, tail = 0;
+  int kind_of[64] = {};       // each slot's last queue call (the helper's)
+  u32 bins[2][3][4] = {};     // [given when finished][kind][under half a refresh, 1, 2, more refreshes]
+  u32 unsure[2] = {};         // already back when looked at
+};
+Shown g_shown;
+
+void ShownMain(void*) {
+  Shown& s = g_shown;
+  u64 last = 0;
+  bool last_sure = false;
+  mutexLock(&s.mutex);
+  for (;;) {
+    while (s.head == s.tail) condvarWait(&s.cv, &s.mutex);
+    const ShownItem item = s.ring[s.tail++ % 16];
+    const int side = (item.kind & 4) ? 1 : 0, kind = std::min(item.kind & 3, 2);
+    if (!item.ahead || !last_sure) {
+      ++s.unsure[side];
+    } else {
+      const double refreshes = double(armTicksToNs(item.back - last)) / 16683333.0;
+      ++s.bins[side][kind][refreshes < 0.5 ? 0 : refreshes < 1.5 ? 1 : refreshes < 2.5 ? 2 : 3];
+    }
+    last = item.back;
+    last_sure = item.ahead;
+  }
+}
+
+void ShownNote(s32 slot, bool ahead) {
+  Shown& s = g_shown;
+  if (s.on.load(std::memory_order_relaxed) <= 0 || slot < 0 || slot >= 64) return;
+  mutexLock(&s.mutex);
+  if (s.head - s.tail < 16) s.ring[s.head++ % 16] = {s.kind_of[slot], armGetSystemTick(), ahead};
+  condvarWakeOne(&s.cv);
+  mutexUnlock(&s.mutex);
+}
+// fnxf_xiii (2026-12-02): RexSwitchPerfAsyncPresentHold: while set, the helper is not started (the calls are the
+// caller's own, as with the setting off) and whether it runs stays undecided.
+std::atomic<int> g_async_hold{0};
+
+// perf/exact-cpu (2026-12-31, fnxf_xiii_present_ready): one turn of the helper with images that wait for the GPU. With frame
+// generation two images a frame are handed over together, a frame's GPU work before they are finished; the display counts a
+// refresh for each from there on. Here the next buffer is taken at once (the renderer does not wait), and each image is queued, in order,
+// when its fence is reached. Called and left with the mutex held.
+void AsyncPresentWhenReady(NWindow* nw) {
+  AsyncPresent& a = g_async;
+  if (a.queue_pending && a.queue_slot >= 0 && a.waiting < 4) {
+    a.jobs[a.waiting++] = {a.queue_slot, a.queue_has_fence, a.queue_fence, a.queue_kind, armGetSystemTick()};
+    a.queue_slot = -1;
+  }
+  const bool diag = g_shown.on.load(std::memory_order_relaxed) > 0;
+  if (a.queue_pending && a.stocked && a.queue_slot < 0) {
+    a.held = true;
+    a.held_rc = 0;
+    a.held_slot = a.stock[0].slot;
+    a.held_fence = a.stock[0].fence;
+    a.stock[0] = a.stock[1];
+    --a.stocked;
+    a.queue_pending = false;
+    condvarWakeAll(&a.done);
+  }
+  const bool take = a.queue_pending && a.queue_slot < 0;
+  const bool any = a.waiting != 0;
+  const bool ahead = !take && diag && !a.stop && a.stocked < 2;
+  a.busy = true;
+  AsyncPresent::Job job = a.jobs[0];
+  mutexUnlock(&a.mutex);
+  s32 next = -1;
+  NvMultiFence next_fence{};
+  Result rc = 0;
+  bool taken = false;
+  static bool dry = false;  // the last look found none: one found now has just come back
+  const bool polled = dry;
+  if ((take || ahead) && R_SUCCEEDED(eventWait(&nw->event, 0))) {
+    rc = __wrap_bqDequeueBuffer(&nw->bq, true, nw->width, nw->height, nw->format, nw->usage, &next, &next_fence);
+    taken = R_SUCCEEDED(rc);
+    if (taken) ShownNote(next, polled);
+  }
+  if (take || ahead) dry = !taken;
+  bool queued = false;
+  if (any) {
+    // 0.2 s at most: a fence that never comes is the renderer's to report.
+    const bool ready = !job.has_fence || !(job.kind & 4) || R_SUCCEEDED(nvMultiFenceWait(&job.fence, taken ? 0 : 500)) ||
+                       armTicksToNs(armGetSystemTick() - job.from) > 200000000ULL;
+    if (ready) {
+      const u64 from = armGetSystemTick();
+      if (job.slot < 64) g_shown.kind_of[job.slot] = job.kind;
+      nw->cur_slot = job.slot;
+      __real_nwindowQueueBuffer(nw, job.slot, job.has_fence ? &job.fence : nullptr);
+      nw->cur_slot = -1;
+      Note(kQueueBuffer, from);
+      queued = true;
+    }
+  } else if (take && !taken) {
+    if (R_FAILED(rc) && (rc & 0x3FFFFF) != MAKERESULT(Module_LibnxBinder, LibnxBinderError_WouldBlock))
+      taken = true;  // (the caller sees the error, as from its own call)
+    else
+      eventWait(&nw->event, 2000000ULL);
+  }
+  mutexLock(&a.mutex);
+  a.busy = false;
+  if (ahead) {
+    if (taken) a.stock[a.stocked++] = {next, next_fence};
+    taken = false;
+  }
+  if (a.stop) condvarWakeAll(&a.done);
+  if (queued) {
+    for (int i = 1; i < a.waiting; ++i) a.jobs[i - 1] = a.jobs[i];
+    --a.waiting;
+  }
+  if (taken) {
+    a.held = true;
+    a.held_rc = rc;
+    a.held_slot = next;
+    a.held_fence = next_fence;
+    a.queue_pending = false;
+  }
+  if (taken || (queued && !a.waiting)) condvarWakeAll(&a.done);
+}
+
+void AsyncPresentMain(void*) {
+  AsyncPresent& a = g_async;
+  mutexLock(&a.mutex);
+  for (;;) {
+    const bool diag = g_shown.on.load(std::memory_order_relaxed) > 0 && a.ahead_ok;
+    while (!a.queue_pending && !a.waiting) {
+      if (!diag || a.stop || a.stocked >= 2) {
+        condvarWait(&a.work, &a.mutex);
+      } else {
+        condvarWaitTimeout(&a.work, &a.mutex, 500000);
+        break;
+      }
+    }
+    NWindow* const nw = a.nw;
+    if (diag || a.stocked || a.waiting || a.queue_slot < 0 || (a.queue_kind & 4)) {
+      AsyncPresentWhenReady(nw);
+      continue;
+    }
+    const s32 slot = a.queue_slot;
+    const bool has_fence = a.queue_has_fence;
+    const NvMultiFence fence = a.queue_fence;
+    mutexUnlock(&a.mutex);
+    const u64 from = armGetSystemTick();
+    if (slot >= 0 && slot < 64) g_shown.kind_of[slot] = a.queue_kind;
+    nw->cur_slot = slot;  // (AsyncPresentWhenReady may have queued another since it was taken)
+    __real_nwindowQueueBuffer(nw, slot, has_fence ? &fence : nullptr);
+    Note(kQueueBuffer, from);
+    s32 next = -1;
+    NvMultiFence next_fence{};
+    const Result rc = __real_nwindowDequeueBuffer(nw, &next, &next_fence);
+    if (R_SUCCEEDED(rc)) ShownNote(next, false);
+    mutexLock(&a.mutex);
+    a.held = true;
+    a.held_rc = rc;
+    a.held_slot = next;
+    a.held_fence = next_fence;
+    a.queue_pending = false;
+    condvarWakeAll(&a.done);
+  }
+}
+
+// Whether the helper makes the calls (decided at the first queue call: the config is read by then).
+bool AsyncPresentOn() {
+  AsyncPresent& a = g_async;
+  int state = a.state.load(std::memory_order_acquire);
+  if (state == 0) [[unlikely]] {
+    if (g_async_hold.load(std::memory_order_acquire) != 0) return false;  // fnxf_xiii (2026-12-02): not yet
+    const std::string value = rex::cvar::GetFlagByName("fnxf_xiii_async_present");
+    state = -1;
+    if (value == "true" || value == "1") {
+      // Cores 0 and 2 (not the feed thread's core 1), at the top priority the process may use: it runs for
+      // microseconds between its waits.
+      if (R_SUCCEEDED(threadCreate(&a.thread, AsyncPresentMain, nullptr, nullptr, 0x10000, 0x2C, 2))) {
+        svcSetThreadCoreMask(a.thread.handle, 2, 0x5);
+        if (R_SUCCEEDED(threadStart(&a.thread))) state = 1;
+      }
+    }
+    a.state.store(state, std::memory_order_release);
+  }
+  return state > 0;
+}
+
+// The queue call handed to the helper. False: not handed (the caller makes it).
+bool AsyncPresentQueue(NWindow* nw, s32 slot, const NvMultiFence* fence) {
+  AsyncPresent& a = g_async;
+  mutexLock(&a.mutex);
+  while (a.queue_pending) condvarWait(&a.done, &a.mutex);
+  if (a.held) {
+    // A buffer dequeued ahead that no caller took: this slot did not come from it. Not expected (a caller dequeues
+    // before it queues); the caller makes this call itself.
+    mutexUnlock(&a.mutex);
+    return false;
+  }
+  a.nw = nw;
+  a.queue_slot = slot;
+  a.queue_has_fence = fence != nullptr;
+  if (fence) a.queue_fence = *fence;
+  // (Every buffer known to the window first: the helper's own dequeue does not ask for one.)
+  a.queue_kind = g_present_kind.load(std::memory_order_relaxed);
+  if ((nw->slots_requested & nw->slots_configured) != nw->slots_configured || !eventActive(&nw->event)) a.queue_kind &= 3;
+  else a.ahead_ok = true;
+  a.queue_pending = true;
+  condvarWakeOne(&a.work);
+  mutexUnlock(&a.mutex);
+  return true;
+}
+
+Result __wrap_nwindowDequeueBuffer(NWindow* nw, s32* out_slot, NvMultiFence* out_fence) {
+  AsyncPresent& a = g_async;
+  if (a.state.load(std::memory_order_acquire) <= 0) return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
+  mutexLock(&a.mutex);
+  while (a.queue_pending) condvarWait(&a.done, &a.mutex);
+  if (a.held && a.nw == nw) {
+    a.held = false;
+    const Result rc = a.held_rc;
+    if (R_SUCCEEDED(rc)) {
+      if (out_slot) *out_slot = a.held_slot;
+      if (out_fence) *out_fence = a.held_fence;
+    }
+    mutexUnlock(&a.mutex);
+    return rc;
+  }
+  mutexUnlock(&a.mutex);
+  return __real_nwindowDequeueBuffer(nw, out_slot, out_fence);
+}
+
+// fnxf_xiii (2026-12-02): the app's start holds the helper back over the boot menu and the shader pre-pass (their
+// own screen, a few frames a second): started by their first frame, its thread's stack (144 KB of the heap, for the
+// whole run) lay among what the pre-pass built and freed, at 68.6 MB in session 145. Released before the game's
+// window exists: the game's first queue call decides and starts it, as at a start that showed neither screen.
+void RexSwitchPerfAsyncPresentHold(int hold) { g_async_hold.store(hold, std::memory_order_release); }
+
+void RexSwitchPresentKind(int kind) { g_present_kind.store(kind, std::memory_order_relaxed); }
+
+// The counts since the last call ([2][3][4] and [2]); starts the measure at the first.
+void RexSwitchPresentShown(unsigned* bins, unsigned* unsure) {
+  Shown& s = g_shown;
+  if (s.on.load(std::memory_order_relaxed) == 0) {
+    int state = -1;
+    if (R_SUCCEEDED(threadCreate(&s.thread, ShownMain, nullptr, nullptr, 0x8000, 0x2C, 2))) {
+      svcSetThreadCoreMask(s.thread.handle, 2, 0x5);
+      if (R_SUCCEEDED(threadStart(&s.thread))) state = 1;
+    }
+    s.on.store(state, std::memory_order_relaxed);
+  }
+  mutexLock(&s.mutex);
+  std::memcpy(bins, s.bins, sizeof(s.bins));
+  std::memcpy(unsure, s.unsure, sizeof(s.unsure));
+  std::memset(s.bins, 0, sizeof(s.bins));
+  std::memset(s.unsure, 0, sizeof(s.unsure));
+  mutexUnlock(&s.mutex);
+}
+
+void RexSwitchPerfPresentQuiesce(NWindow* nw) {
+  AsyncPresent& a = g_async;
+  if (a.state.load(std::memory_order_acquire) <= 0) return;
+  mutexLock(&a.mutex);
+  a.stop = true;
+  while (a.queue_pending || a.waiting || a.busy) condvarWait(&a.done, &a.mutex);
+  while (a.stocked && a.nw == nw) {
+    --a.stocked;
+    nw->cur_slot = a.stock[a.stocked].slot;
+    nwindowCancelBuffer(nw, nw->cur_slot, &a.stock[a.stocked].fence);
+  }
+  a.stop = a.ahead_ok = false;
+  if (a.held && a.nw == nw) {
+    a.held = false;
+    nw->cur_slot = a.held_slot;
+    if (R_SUCCEEDED(a.held_rc)) nwindowCancelBuffer(nw, a.held_slot, &a.held_fence);
+  }
+  mutexUnlock(&a.mutex);
+}
+
 Result __wrap_nwindowQueueBuffer(NWindow* nw, s32 slot, const NvMultiFence* fence) {
   const u64 from = armGetSystemTick();
   const unsigned request = g_interval_swap.load(std::memory_order_relaxed);
   if (request != 0 && nw != nullptr && nw->swap_interval != request) {
     nwindowSetSwapInterval(nw, request);
   }
-  const Result rc = __real_nwindowQueueBuffer(nw, slot, fence);
-  Note(kQueueBuffer, from);
+  const bool async = AsyncPresentOn();
+  const bool handed = async && AsyncPresentQueue(nw, slot, fence);  // the helper times its own call
+  const Result rc = handed ? 0 : __real_nwindowQueueBuffer(nw, slot, fence);
+  if (!handed) Note(kQueueBuffer, from);
   // fnxf_xiii (2026-10-27): every gap of more than 150 ms between two presents is a hitch for the stack report
   // (RexSwitchPerfHitch: "during the hitches" in rex_profile.log, with switch_profile_stacks). Nothing called it before.
   // 150 ms: the stops looked for (0.5-1 s), not a busy fight's slow frames (15 FPS is 67 ms).

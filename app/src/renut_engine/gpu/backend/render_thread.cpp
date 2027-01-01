@@ -26,6 +26,7 @@
 #include "profiler/switch_cpu_profiler.h"  // fnxf_xiii (2026-10-24): MarkSlowFrameCompanion
 #endif
 
+#include <rex/ab_trial.h>
 #include <rex/cvar.h>
 REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-25): sdk/src/system/xobject.cpp
 
@@ -88,6 +89,10 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_batch_clock, true, "Game/Enhancements",
 #endif
 
 
+#if defined(__SWITCH__)
+extern "C" void ThreadSmallBlocks();  // nx_shaders/thread_alloc.cpp
+#endif
+
 namespace renut::gpu {
 void SettleExportsForFence();  // fnxf_xiii (2026-11-16): render/draw.cpp (fnxf_xiii_fence_waits_exports)
 bool StepDeferredMemExportsIdle();  // fnxf_xiii (2026-10-28): render/draw.cpp
@@ -129,7 +134,7 @@ inline void PrefetchItemTo(const Item &item) {
 inline void PrefetchItem(const Item &item) {
   static std::atomic<int8_t> l2_on{-1};  // fnxf_xiii (2026-12-19, from mf2_nx): fnxf_xiii_once.h
   const bool l2 = fnxf_xiii::OnceFlag(l2_on, [] { return REXCVAR_GET(fnxf_xiii_renut_prefetch_l2); });
-  if (l2)
+  if (l2 != RexAbFlipped(kRexAbItemL2))
     PrefetchItemTo<2>(item);
   else
     PrefetchItemTo<3>(item);
@@ -186,7 +191,7 @@ size_t WakeBatch() {
     v = std::max(1, int(REXCVAR_GET(fnxf_xiii_renut_wake_batch)));
     n.store(v, std::memory_order_relaxed);
   }
-  return size_t(v);
+  return RexAbFlipped(kRexAbWakeBatch) ? 64 : size_t(v);
 }
 std::vector<Item> g_queue;
 
@@ -454,6 +459,9 @@ void Run() {
   SetThreadDescription(GetCurrentThread(), L"renut render");
 #endif
   fnxf_xiii::renut_gpu::OnRenderThreadStart();  // fnxf_xiii: its core and priority on the Switch
+#if defined(__SWITCH__)
+  ThreadSmallBlocks();  // perf/exact-cpu (2026-12-31): nx_shaders/thread_alloc.cpp
+#endif
 #if defined(__SWITCH__)
   // fnxf_xiii (2026-10-24): sampled through the game thread's slow frames too (fnxf_xiii_cpu_profiler,
   // fnxf_xiii_slow_frame_profile_ms): what the render thread did while the game waited for its fences.
@@ -873,6 +881,8 @@ void Push(std::function<void()> work, bool locked, const void *prefetch0 = nullp
 }
 
 } // namespace
+
+uint64_t NextPosition() { return g_lockfree ? g_enqueue.load(std::memory_order_acquire) : 0; }
 
 void Queue(std::function<void()> work) {
   Push(std::move(work), true);

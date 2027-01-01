@@ -63,6 +63,16 @@ struct DrawCall {
 // ring is kicked; the game may write them after the draw call until then.
 // Also before the command list is submitted.
 void FlushVertexFillsLocked();
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks): what the open lists' draws still have to read from the game's
+// memory at its next kick (0: nothing). And the diagnostic mode's early reading: every fill read and hashed now, the
+// hashes compared at the game's kick (CheckEarlyReadsLocked, before that kick's own fills).
+struct SoftKickCounts {
+  uint64_t reads = 0, bytes = 0, changed = 0, changed_bytes = 0;
+};
+size_t VertexFillsWaitingLocked();
+void ReadFillsEarlyLocked();
+void CheckEarlyReadsLocked();
+SoftKickCounts TakeEarlyReadCounts();  // any thread
 
 // The float constants of a replayed draw: the groups of four registers its
 // command buffer had set by the draw (m_Pending bit 63 - group) are in the
@@ -143,8 +153,20 @@ struct HostTexture;
 // fnxf_xiii (2026-10-19, fnxf_xiii_renut_depth_words_lazy): 'dest' (a depth resolve destination) is read through its words:
 // writes them now if its last resolve did not (from the unchanged source), and from now on at every resolve.
 void EnsureDepthWordsLocked(HostTexture &dest);
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): the words of 'dest' (else its depth) drawn into 't' from
+// row 'row' on, straight from the target's image that still holds its content. False: not done (its texture and a copy then).
+bool DrawDepthIntoLocked(HostTexture &dest, HostTexture &t, uint32_t row, bool words);
 
-void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *source_rect,
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs): whether the resolve that runs is followed at once by the game's
+// next one, of the same target's sample 1 (queued.cpp; the render thread's item only). Its sample 0 may then wait for it.
+bool ResolveFollowedLocked();
+// After the second: the first's copy drawn alone, if the second did not take it along.
+void FlushHeldResolveLocked();
+
+// perf/exact-cpu (2026-12-31): the surface a resolve reads (its flags' bits 0-2), all that it takes from the device: a queued resolve
+// notes this one address, not the device's 12,888 bytes (0.24 ms a frame of the game's thread in fights, measured).
+u32 ResolveSourceVa(const u8 *device_state, u32 flags);
+void ResolveStateLocked(u32 source_va, u32 flags, const ClearRect *source_rect,
                         u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
                         i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                         const float clear_color[4], float clear_depth, u32 clear_stencil);

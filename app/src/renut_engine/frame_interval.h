@@ -18,8 +18,15 @@ bool GameLockOff();
 // fnxf_xiii_frame_interval (1 = 60 fps, 2 = 30, 3 = 20, 4 = 15).
 uint32_t GameVblanks();
 
+// perf/exact-cpu (2026-12-31): fnxf_xiii_frame_interval kForty is 40 fps at 60 Hz: one and a half refreshes a frame, 1 and 2 in
+// turn by the guest Swap's number, the same for the game's limiter (after that Swap) and for how long its image stays up.
+inline constexpr int kForty = 5;
+bool Forty();
+uint32_t GameVblanks(uint64_t swap);
+double VblanksAFrame();  // on average
+
 // The swapchain's interval (refreshes an image is shown for; 0 = no wait), given renut_vsync.
-uint32_t SwapInterval(bool vsync);
+uint32_t SwapInterval(bool vsync, uint64_t swap);
 
 // A prerendered movie (.wmp) is open (the SDK counts its file objects).
 bool MoviePlaying();

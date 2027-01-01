@@ -150,6 +150,7 @@ struct SurfaceMemo {
 SurfaceMemo g_surface_memo[64];  // fnxf_xiii (2026-10-19, render-thread proposal 8): 64, indexed by a hash of the VA
 uint64_t g_surface_epoch = 1;
 
+}  // namespace
 void FreeDepthViews(std::vector<DepthImage::View> &views) {
   for (DepthImage::View &v : views) {
     if (v.slot != UINT32_MAX && v.slot != kInvalidDescriptor)
@@ -158,6 +159,7 @@ void FreeDepthViews(std::vector<DepthImage::View> &views) {
   }
   views.clear();
 }
+namespace {
 
 void RetireTarget(HostSurface &surface) {
   if (surface.handed)  // fnxf_xiii (2026-11-17): colour targets too (fnxf_xiii_colour_handover)
@@ -174,6 +176,8 @@ void RetireTarget(HostSurface &surface) {
     Video::FreeTextureSlotLocked(surface.stencil_slot);
   surface.stencil_slot = UINT32_MAX;
   Video::RetireLocked(std::move(surface.stencil_view));
+  ShadowPairLostLocked(surface.pair, surface.half);
+  surface.pair = -1;
   Video::RetireLocked(std::move(surface.texture));
 }
 
@@ -699,12 +703,18 @@ void SwapDepthImageLocked(HostSurface &surface, DepthImage &image) {
   std::swap(surface.stencil_view, image.stencil_view);
   std::swap(surface.stencil_slot, image.stencil_slot);
   std::swap(surface.handover_views, image.views);
+  std::swap(surface.pair, image.pair);
+  std::swap(surface.half, image.half);
   image.host_width = surface.scale.Size(surface.width);
   image.host_height = surface.scale.Size(surface.height);
   image.format = surface.format;
   image.samples = surface.samples;
   image.format_word = surface.format_word;
   image.colour = !surface.depth;  // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover)
+}
+
+uint64_t NextImageGenerationLocked() {
+  return g_next_generation++;
 }
 
 bool MakeDepthImageLocked(const HostSurface &surface, DepthImage &image) {
@@ -757,6 +767,8 @@ void RetireDepthImageLocked(DepthImage &image) {
     Video::FreeTextureSlotLocked(image.stencil_slot);
   image.stencil_slot = UINT32_MAX;
   Video::RetireLocked(std::move(image.stencil_view));
+  ShadowPairLostLocked(image.pair, image.half);
+  image.pair = -1;
   Video::RetireLocked(std::move(image.texture));
 }
 

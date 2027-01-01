@@ -128,6 +128,24 @@ def write_regs(gen):
     open(os.path.join(gen, 'regs.cpp'), 'w').write(''.join(acc))
 
 
+# perf/exact-cpu (2026-12-30): the passes of tools/post_codegen_switch.py that write one instruction another way; the game's
+# code goes through them, so the tests do too (--as-generated: not). The others move whole functions' registers and calls.
+FORMS = ['vec_byteswap.py', 'vperm_one_source.py', 'float_loads.py', 'vsel_neon.py', 'vec_neon_forms.py']
+
+
+def rewrite(gen):
+    work = os.path.join(gen, 'forms')
+    os.makedirs(work)
+    code, head = os.path.join(gen, 'ppc_test_functions.cpp'), os.path.join(gen, 'ppc_config.h')
+    shutil.move(code, os.path.join(work, 'ppc_test_recomp.0.cpp'))
+    shutil.move(head, os.path.join(work, 'ppc_test_pch.h'))
+    for p in FORMS:
+        run([sys.executable, os.path.join(ROOT, 'tools', p), '--gen', work])
+    shutil.move(os.path.join(work, 'ppc_test_recomp.0.cpp'), code)
+    shutil.move(os.path.join(work, 'ppc_test_pch.h'), head)
+    shutil.rmtree(work)
+
+
 def split_functions(gen):
     src = open(os.path.join(gen, 'ppc_test_functions.cpp')).read()
     blocks = re.split(r'\n(?=DEFINE_REX_FUNC\()', src[src.index('// Function implementations'):])
@@ -148,6 +166,7 @@ def main():
     ap.add_argument('--rexglue', default=os.path.join(ROOT, 'out', 'host', 'bin', 'rexglue' + EXE))
     ap.add_argument('--manifest', default=os.path.join(ROOT, 'app', 'fnxf_xiii_manifest.toml'))
     ap.add_argument('--jobs', type=int, default=os.cpu_count() or 2)
+    ap.add_argument('--as-generated', action='store_true', help='without the rewriting passes the game goes through')
     args = ap.parse_args()
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
@@ -176,6 +195,8 @@ def main():
     with open(os.path.join(romfs, 'known.txt'), 'w') as f:
         f.write(''.join('%s\t%s\n' % kv for kv in KNOWN.items()))
     write_regs(gen)
+    if not args.as_generated:
+        rewrite(gen)
     split_functions(gen)
     print('5/6 Building the homebrew (devkitA64)')
     build = os.path.join(out, 'build')

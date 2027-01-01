@@ -15,6 +15,7 @@
 
 #include <fmt/format.h>
 #include <plume_render_interface.h>
+#include <plume_deko3d.h>  // g_deko3dQueryCounter
 #include <rex/cvar.h>
 
 #include "renut_engine/gpu/backend/backend.h"
@@ -26,6 +27,11 @@
 REXCVAR_DEFINE_DOUBLE(renut_gpu_profile, 0.0, "Nuts&Bolts/Debug",
                       "Every this many seconds, log the GPU's time per frame by kind of work "
                       "(draws per target, resolves, mip levels, present). 0 = off.");
+// perf/exact-cpu (2026-12-31): how many pixels are computed for nothing (hidden by what is drawn after them).
+REXCVAR_DEFINE_INT32(fnxf_xiii_diag_gpu_counter, 0, "Game/Diagnostics",
+                     "renut_gpu_profile counts this instead of time: 10 the pixels computed, 2 the samples passed (1 'ms' is 10,000 of them)")
+    .range(0, 15)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // fnxf_xiii (package 28b): the passes split by pixel shader (render/draw.cpp, ShaderProfileLabel), more lines.
 REXCVAR_DECLARE(bool, fnxf_xiii_renut_diag_gpu_shaders);
 // fnxf_xiii (2026-10-23): with the per-shader breakdown, the GLSL of this many of the costliest pixel and vertex shaders
@@ -348,6 +354,7 @@ void BeginList(VideoState &s) {
     slot.list = 0;
     std::fill(slot.draws.begin(), slot.draws.end(), 0u);
     std::fill(slot.amounts.begin(), slot.amounts.end(), 0ull);
+    plume::g_deko3dQueryCounter = uint32_t(REXCVAR_GET(fnxf_xiii_diag_gpu_counter));
     slot.active = REXCVAR_GET(renut_gpu_profile) > 0.0 && s.device->getCapabilities().queryPools;
     // fnxf_xiii (2026-10-19, GPU): with the per-shader breakdown (a timestamp at nearly every draw), one frame in
     // kShaderSample is timed; the report's averages are over the timed frames (draws are counted in them only).

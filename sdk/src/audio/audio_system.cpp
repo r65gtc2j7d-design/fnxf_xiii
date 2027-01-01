@@ -46,6 +46,10 @@ REXCVAR_DEFINE_BOOL(audio_diag_critical_priority, false, "Audio",
 // and let the normal AudioSystem handling take it, to prevent duplicate
 // implementations. They can be found in xboxkrnl_audio_xma.cc
 
+#if defined(__SWITCH__)
+void RexSwitchAudioCoreBusy();  // audio/switch/switch_audio_system.cpp (audio_diag_missing)
+#endif
+
 namespace rex::audio {
 
 namespace {
@@ -174,6 +178,9 @@ void AudioSystem::WorkerThreadMain() {
         function_dispatcher_->Execute(worker_thread_->thread_state(), client_callback, args,
                                       rex::countof(args));
         dispatching_client_.store(-1, std::memory_order_release);
+#if defined(__SWITCH__)
+        RexSwitchAudioCoreBusy();
+#endif
         if (diag_pump_count < 10) {
           REXAPU_DEBUG("AudioWorker: callback returned for client {}", index);
         }

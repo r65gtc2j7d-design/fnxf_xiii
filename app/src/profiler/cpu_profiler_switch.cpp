@@ -145,6 +145,25 @@ namespace
     Bucket g_inclTable[INCL_TABLE_SIZE];
     uint32_t g_inclSamples = 0;
     uint32_t g_inclDropped = 0;
+
+    // perf/exact-cpu (2026-12-29, fnxf_xiii_diag_job_peak): one watched job of the main thread at a time. Recording is
+    // only entered and left by the main thread; the sampler looks at it, and adds to the samples, with that thread
+    // paused. A job over its limit leaves its samples to the sampler, which writes them and frees them.
+    constexpr uint32_t PEAK_SAMPLES = 64;
+    constexpr uint64_t PEAK_INTERVAL_NS = 500'000;
+    struct PeakSample
+    {
+        uint64_t tick;
+        uint32_t count;
+        uint32_t chain[INCL_CALLERS + 1];
+    };
+    enum : uint32_t { PEAK_IDLE, PEAK_RECORDING, PEAK_DONE };
+    std::atomic<bool> g_peaksOn{ false };
+    std::atomic<uint32_t> g_peakState{ PEAK_IDLE };
+    PeakSample g_peakSamples[PEAK_SAMPLES];
+    uint32_t g_peakCount = 0;
+    uint64_t g_peakBegin = 0, g_peakEnd = 0;
+    uint32_t g_peakFunction = 0;
     WaitBucket g_waitTable[WAIT_TABLE_SIZE];
     uint32_t g_waitDropped = 0;
     Thread g_samplerThread;
@@ -293,6 +312,49 @@ namespace
             }
         }
         return count;
+    }
+
+    void SamplePeak(uint8_t* stackCopy)
+    {
+        const Handle main = g_mainThread.load(std::memory_order_relaxed);
+        const uint32_t before = g_peakState.load(std::memory_order_acquire);
+        if (before == PEAK_RECORDING && main != 0 && R_SUCCEEDED(svcSetThreadActivity(main, ThreadActivity_Paused)))
+        {
+            ThreadContext context;
+            if (R_SUCCEEDED(svcGetThreadContext3(&context, main)) &&
+                g_peakState.load(std::memory_order_acquire) == PEAK_RECORDING && g_peakCount < PEAK_SAMPLES)
+            {
+                PeakSample& sample = g_peakSamples[g_peakCount++];
+                sample.tick = armGetSystemTick();
+                sample.chain[0] = InModule(context.pc.x) ? uint32_t(context.pc.x - g_moduleBase) : 0;
+                sample.count = 1 + DeepCallers(context, sample.chain + 1, stackCopy);
+            }
+            svcSetThreadActivity(main, ThreadActivity_Runnable);
+        }
+        if (g_peakState.load(std::memory_order_acquire) == PEAK_DONE)
+        {
+            std::string text;
+            char part[128];
+            snprintf(part, sizeof(part), "job peak %08X: %llu us, %u samples, at %llu ms\n", g_peakFunction,
+                     (unsigned long long)(armTicksToNs(g_peakEnd - g_peakBegin) / 1000), g_peakCount,
+                     (unsigned long long)(armTicksToNs(g_peakBegin) / 1000000));
+            text = part;
+            for (uint32_t i = 0; i < g_peakCount; i++)
+            {
+                const PeakSample& sample = g_peakSamples[i];
+                snprintf(part, sizeof(part), " peak %llu",
+                         (unsigned long long)(armTicksToNs(sample.tick - g_peakBegin) / 1000));
+                text += part;
+                for (uint32_t c = 0; c < sample.count; c++)
+                {
+                    snprintf(part, sizeof(part), " %x", sample.chain[c]);
+                    text += part;
+                }
+                text += '\n';
+            }
+            os::switch_cpu_profiler::WriteLog(text);
+            g_peakState.store(PEAK_IDLE, std::memory_order_release);
+        }
     }
 
     void AddWaitSample(uint32_t slot, const uint32_t (&callers)[WAIT_CALLERS])
@@ -609,7 +671,16 @@ namespace
 
         while (true)
         {
-            svcSleepThread(SAMPLE_INTERVAL_NS);
+            if (g_peaksOn.load(std::memory_order_relaxed))
+            {
+                for (uint64_t slept = 0; slept < SAMPLE_INTERVAL_NS; slept += PEAK_INTERVAL_NS)
+                {
+                    svcSleepThread(PEAK_INTERVAL_NS);
+                    SamplePeak(inclCopy);
+                }
+            }
+            else
+                svcSleepThread(SAMPLE_INTERVAL_NS);
 
             mutexLock(&g_slotsMutex);
             for (uint32_t slot = 0; slot < MAX_THREADS; slot++)
@@ -941,6 +1012,30 @@ void os::switch_cpu_profiler::MarkSlowFrameCompanion(const char* name)
 void os::switch_cpu_profiler::SetInclusive(bool on)
 {
     g_inclusiveOn.store(on, std::memory_order_relaxed);
+}
+
+void os::switch_cpu_profiler::SetJobPeaks(bool on)
+{
+    g_peaksOn.store(on, std::memory_order_relaxed);
+}
+
+void os::switch_cpu_profiler::JobPeakBegin()
+{
+    if (g_peakState.load(std::memory_order_acquire) != PEAK_IDLE)
+        return; // The last one is still being written.
+    g_peakCount = 0;
+    g_peakBegin = armGetSystemTick();
+    g_peakState.store(PEAK_RECORDING, std::memory_order_release);
+}
+
+void os::switch_cpu_profiler::JobPeakEnd(uint32_t function, uint64_t limitNs)
+{
+    if (g_peakState.load(std::memory_order_acquire) != PEAK_RECORDING)
+        return;
+    g_peakEnd = armGetSystemTick();
+    g_peakFunction = function;
+    const bool over = armTicksToNs(g_peakEnd - g_peakBegin) > limitNs;
+    g_peakState.store(over ? PEAK_DONE : PEAK_IDLE, std::memory_order_release);
 }
 
 void os::switch_cpu_profiler::SetSlowFrameThreshold(uint32_t milliseconds)

@@ -586,6 +586,25 @@ uint64_t HeapSitesReport(void (*site)(uint64_t bytes, uint32_t count, const uint
 
 extern "C" {
 
+#if defined(__SWITCH__)
+// perf/exact-cpu (2026-12-31): the monotonic clock, read some 1,000 times a frame by the render thread's timers: libstdc++ asks newlib,
+// newlib libnx, and libnx converts the system's counter (19.2 MHz) as here, counted from the hour at the program's start. The same
+// nanoseconds, but for the counter's own steps of 52: that hour is taken from libnx's clock the first time.
+int64_t __real__ZNSt6chrono3_V212steady_clock3nowEv();
+int64_t __wrap__ZNSt6chrono3_V212steady_clock3nowEv() {
+  static std::atomic<int64_t> origin{INT64_MIN};
+  uint64_t ticks;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+  int64_t from = origin.load(std::memory_order_relaxed);
+  if (from == INT64_MIN) [[unlikely]] {
+    const int64_t made = __real__ZNSt6chrono3_V212steady_clock3nowEv() - int64_t(ticks * 625 / 12);
+    if (origin.compare_exchange_strong(from, made, std::memory_order_relaxed))
+      from = made;
+  }
+  return from + int64_t(ticks * 625 / 12);
+}
+#endif
+
 // newlib's one heap lock: how long a pre-pass thread waits for it.
 void __wrap___malloc_lock(struct _reent *r) {
   if (!t_cache) {
@@ -624,7 +643,67 @@ struct InNewlib {
 
 static inline bool Active() { return g_threads_on.load(std::memory_order_relaxed) != 0 && t_active && t_cache; }
 
+// perf/exact-cpu (2026-12-31): the small blocks a long-lived thread frees, kept for its next allocations of the same size: the sound
+// decoder and the render thread make and free the same few sizes all the time, each time through newlib's one lock and its bins.
+// The blocks stay newlib's own, handed out from newlib's point of view, so any thread may free or grow any of them as before.
+// A thread that has not asked for it (ThreadSmallBlocks) pays one load.
+namespace {
+constexpr size_t kSmallChunk = 1024, kSmallKept = 24;  // the largest chunk kept, and how many of each size
+struct SmallBlocks {
+  struct Bin {
+    void *head;
+    uint32_t count;
+  } bins[kSmallChunk / 16 + 1];
+};
+thread_local SmallBlocks *t_small = nullptr;
+
+// newlib: 8 bytes before a block, the size of its chunk (a multiple of 16) and three flags.
+constexpr size_t ChunkFor(size_t size) { return size <= 24 ? 32 : (size + 8 + 15) & ~size_t(15); }
+inline size_t ChunkOf(const void *p) {
+  size_t word;
+  std::memcpy(&word, static_cast<const char *>(p) - 8, sizeof(word));
+  return word & ~size_t(15);
+}
+inline void *SmallTake(size_t size) {
+  SmallBlocks *const s = t_small;
+  if (!s || size > kSmallChunk - 8)
+    return nullptr;
+  SmallBlocks::Bin &bin = s->bins[ChunkFor(size) / 16];
+  void *const p = bin.head;
+  if (p) {
+    std::memcpy(&bin.head, p, sizeof(void *));
+    --bin.count;
+  }
+  return p;
+}
+inline bool SmallKeep(void *p) {
+  SmallBlocks *const s = t_small;
+  if (!s)
+    return false;
+  const size_t chunk = ChunkOf(p);
+  if (chunk > kSmallChunk || chunk < 32)
+    return false;
+  SmallBlocks::Bin &bin = s->bins[chunk / 16];
+  if (bin.count >= kSmallKept)
+    return false;
+  std::memcpy(p, &bin.head, sizeof(void *));
+  bin.head = p;
+  ++bin.count;
+  return true;
+}
+}  // namespace
+
+// (C linkage: the SDK's sound decoder calls it by name, when it is there)
+void ThreadSmallBlocks() {
+#if defined(__SWITCH__)
+  if (!t_small)
+    t_small = static_cast<SmallBlocks *>(__real_calloc(1, sizeof(SmallBlocks)));
+#endif
+}
+
 static void *Alloc(size_t size, bool libc) {
+  if (void *p = SmallTake(size))
+    return p;
   if (Active()) {
     if (size <= kMaxSmall) {
       if (void *p = CacheAlloc(*t_cache, size))
@@ -655,6 +734,8 @@ static void Free(void *p) {
   }
   if (!p)
     return;
+  if (SmallKeep(p))
+    return;
   Untrack(p);  // fnxf_xiii (2026-10-26)
   if (t_cache) {
     MyWaits().heap_free_foreign++;
@@ -682,6 +763,8 @@ void *__wrap_calloc(size_t count, size_t size) {
       std::memset(p, 0, total);
     return p;
   }
+  if (void *p = SmallTake(total))
+    return std::memset(p, 0, total);
   if (t_cache)
     MyWaits().heap_inactive++;
   HeapTimer timer;

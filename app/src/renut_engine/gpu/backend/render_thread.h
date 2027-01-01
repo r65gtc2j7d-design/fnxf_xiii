@@ -26,6 +26,10 @@
 
 namespace renut::gpu::render_thread {
 
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs): the position the next push will claim (0 without the
+// lock-free ring): unchanged between two looks when nothing was queued in between.
+uint64_t NextPosition();
+
 // Runs 'work' on the render thread after everything queued before it, with
 // State().mutex held.
 void Queue(std::function<void()> work);

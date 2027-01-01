@@ -12,6 +12,12 @@ includes = ["overrides.toml"]
 # fnxf_xiii (2026-10-21): each function in its own file (generated/default/fnxf_xiii_recomp_<address>.cpp): a function's
 # file and lines stay the same when others change, which keeps a GCC profile (PGO) valid for it.
 one_function_per_file = true
+# perf/exact-cpu (2026-12-29): direct calls between recompiled functions pass r3-r10, f1-f13 and lr as C++ arguments and
+# return r3 as a value, instead of storing and loading them in the context at every call. Functions our code replaces or
+# calls keep the old form (tools/args_exclude.py writes the list at each build). Checked with tools/args_difftest on all
+# 44 495 functions, 6 random runs each: the same memory accesses, calls and results.
+args_in_registers = true
+args_in_registers_exclude_file = "args_in_registers_exclude.txt"
 # fnxf_xiii (2026-10-23): fctid / fctidz / fctiw through rex::ppc (diet_ops.h). The default expression uses
 # simde_mm_cvtsd_si64/si32, which on AArch64 is (int)round(v): halves away from zero (2.5 -> 3), where PowerPC
 # rounds in FPSCR.RN (to nearest even by default: 2.5 -> 2). Checked against qemu-ppc fctiw.

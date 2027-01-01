@@ -19,6 +19,10 @@
 
 namespace rex::input::nx {
 
+// perf/exact-cpu (2026-12-31): pad 1 as read (npad buttons, left stick), before the game sees it; true: the game sees no input
+// (the app's settings menu in play is open). Set before the drivers start.
+extern bool (*g_pad_filter)(uint64_t held, int32_t left_x, int32_t left_y);
+
 // Polls the pads directly from HID shared memory on the calling guest thread.
 // Unlike the SDL driver it needs no window and no UI-thread event pump.
 //

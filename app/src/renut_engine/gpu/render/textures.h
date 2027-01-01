@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
 
@@ -37,6 +38,12 @@ std::string TakeTextureUploadReport();
 
 struct DepthImage;   // render/surfaces.h
 struct HostSurface;
+
+// perf/exact-cpu (2026-12-29): a number no other host texture has had (HostTexture::serial).
+inline uint64_t NextTextureSerial() {
+  static std::atomic<uint64_t> serial{0};
+  return serial.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 struct HostTexture {
   u32 guest_va = 0;
@@ -125,6 +132,11 @@ struct HostTexture {
   std::unique_ptr<plume::RenderFramebuffer> depth_framebuffer;
   // fnxf_xiii (2026-10-18): a resolve destination as the target of DrawResolveCopy (draw.cpp), made at its first one.
   std::unique_ptr<plume::RenderFramebuffer> copy_framebuffer;
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs): 'texture' and that of the destination with the serial
+  // pair_serial (its other sample's), as one draw's two targets. 'serial' changes when 'texture' goes.
+  std::unique_ptr<plume::RenderFramebuffer> pair_framebuffer;
+  uint64_t pair_serial = 0;
+  uint64_t serial = NextTextureSerial();
   // fnxf_xiii (2026-11-08): its host levels as targets of their own (UpdateResolveMipsLocked draws each level straight
   // into the texture on deko3d: no scratch target and no copy, whose full barriers made the levels of the 1920x1080
   // post-processing textures cost ~0.65 ms each), with a sampled view of each (the next level's source).
@@ -182,6 +194,18 @@ struct HostTexture {
   uint64_t handed_writes = 0;
   std::shared_ptr<DepthImage> held;
   bool held_current = false;
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): a resolve whose words are read, left in its target's
+  // image all the same: drawn after all, it is drawn with its words. composite_target: this texture (one put together
+  // from resolve destinations, 'composite_copied') can be drawn into.
+  bool handed_words = false;
+  bool composite_target = false;
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs; render/draw.cpp, "Shadow pairs"): a resolve destination that is a part of a
+  // texture put together: 1 resolved first, 2 resolved second, and its half; the order of its last resolve. The texture
+  // put together: the pair it is read from instead of from 'texture', and that pair's serial then.
+  uint8_t pair_role = 0, pair_half = 0;
+  uint64_t resolve_order = 0;
+  int8_t pair = -1;
+  uint64_t shadow_serial = 0;
 };
 
 struct TextureBinding {
@@ -223,6 +247,7 @@ void NoteTextureUnlocked(u32 resource_va);
 // Reads the guest data of uploads recorded with a deferred read (linear
 // textures) into their staging memory. Before the command list is submitted.
 void FlushTextureFillsLocked();
+size_t TextureFillsWaitingLocked();  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks)
 
 // fnxf_xiii (2026-11-05, seen15/16): runs fn(0) on the calling thread and fn(1), fn(2) on the two copy helpers (cores 0
 // and 2, the render thread's priority; the large texture untiles' helpers) as they get
@@ -266,7 +291,14 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
 // through while its content is a target's image ('mapping': the fetch swizzle as its own views take it), or UINT32_MAX
 // (its own texture); and a destination that goes stops holding anything.
 uint32_t DepthHandOverSlotLocked(HostTexture &dest, const plume::RenderComponentMapping &mapping, BindEffects *fx);
+// perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs; render/draw.cpp, "Shadow pairs").
+bool ShadowPairBindLocked(HostTexture &t, HostTexture &top, HostTexture &bottom, bool words);
+bool ShadowPairStaleLocked(const HostTexture &t);
+uint32_t ShadowPairSlotLocked(const HostTexture &t, const plume::RenderComponentMapping &mapping);
+bool ShadowPairDrawLocked(HostTexture &t);
 void DepthHandOverForgetLocked(HostTexture &dest);
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs; draw.cpp): 'dest' goes: a copy into it not drawn yet is not drawn.
+void ForgetHeldResolveLocked(const HostTexture &dest);
 // fnxf_xiii (2026-11-08): a destination left in a target's image drawn into its own texture (for a copy of it).
 // 0 nothing to draw, 1 drawn from a target's image, 2 from a held image, 3 / 4 the same failed.
 int DepthHandOverMaterialiseLocked(HostTexture &dest);

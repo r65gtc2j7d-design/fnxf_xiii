@@ -1,6 +1,9 @@
 # FNXF XIII
 Static Recompilation of FINAL FANTASY XIII for Nintendo Switch
 
+This is a modified copy of [recomp-nx/fnxf_xiii](https://github.com/recomp-nx/fnxf_xiii) 1.0.2, with performance work on top. Every change is in
+[IMPROVEMENTS.md](IMPROVEMENTS.md).
+
 No game files are in this repository.
 
 If you want to contribute, you can send me `fnxf_xiii_variants.txt`, `fnxf_xiii_uam_paths.txt`  `pipeline_list.txt` from `fnxf_xiii/shaders` folder after playing some part of game, the best would be if you would send it after finishing whole game.
@@ -23,8 +26,32 @@ Additional improvements:
 - The Switch's buttons in the game's interface
 - Removed two first popups about selecting user and mass storage device, removed mass storage device option from save menu
 
+Added by this version:
+- The settings menu during the game: press both sticks together, B closes it and saves. It lists only what can be changed while playing
+- A 40 FPS setting: pictures stay 1 and 2 refreshes in turn on a 60 Hz screen, smoother than 30 but not perfectly even
+- Frame generation (off by default): 60 pictures shown a second for 30 computed. Choose it once in the boot menu, then it can be turned on and off in play. It needs a 1280x720 scene and frame interval 2
+- Many CPU, GPU and audio optimizations, with the same picture settings
+
 ## Performance
-Goal was to get 30 FPS in two places: in first tutorial battle when it shows if you want to start tutorial, and in first walkable section. In both 30 FPS is achievable with standard handheld clocks of 1020 MHz (CPU), 460 MHz (GPU) and 1331 MHz (RAM). It is recommended though to use higher clocks for getting locked 30 FPS experience because around 50% of game is holding 30 FPS with those clocks, except for busy fights first location in Chapter 8 is the most demanding one in whole game.
+
+Measured in chapter 1 only, on one console, at standard handheld clocks (1020 MHz CPU, 460 MHz GPU, memory at 1600 MHz on that console), 1024x576,
+MSAA 2x, Lanczos, no FPS limit:
+
+| | All options off (close to 1.0.2) | This version |
+|---|---|---|
+| Fight | 24.1 FPS | 47.5 FPS |
+| Corridor | 37.5 FPS | 60 FPS (the limit) |
+
+At 1280x720 with the 30 FPS limit, chapter 1 holds 30 FPS. Chapter 8, the most demanding part of the game, was not measured.
+
+The right column uses the fourth core and the sound updates on another core, both off by default (together +8.6 % in the fight, measured on an
+earlier version: 37.4 to 40.6 FPS). They need a launcher whose NPDM allows cores 0 to 3, and these lines in `/switch/fnxf_xiii/fnxf_xiii.toml`:
+
+```
+switch_audio_thread_cores = 8
+switch_guest_thread_cores = "829E0338:4,82795650:E,82793F78:F"
+fnxf_xiii_job_split = true
+```
 
 ## Required game files
 
@@ -32,7 +59,7 @@ The Xbox 360 release with Title ID `535107E4` and Media ID `602A3E5A`.
 
 Its texts are in English, German, French, Spanish and Italian. More languages through language packs, more below.
 
-Skip to "Game data" section if you downloaded NRO from Releases.
+There is no built NRO here: build it with the steps below and your own `default.xex`.
 
 ## Tools (Windows)
 ```
@@ -191,6 +218,8 @@ The tools in `tools/` make the parts of a pack from the game's files (extracted 
 4. Copy the `run_*.fxpg` files from the SD card's `/switch/fnxf_xiii/pgo` to `pgo/` in the project's root.
 5. Build with `pgo_use_switch_o3_lto_batched.bat`. The final NRO is `out/fnxf_xiii/fnxf_xiii_o3_lto.nro`.
 
+`pgo/` already holds the profiles of this version, made with devkitA64 GCC 16.2.0: with the same GCC, step 5 alone is enough.
+
 ## Third-party code
 
 - [reNut](https://github.com/masterspike52/reNut): the project this one started from, and its renderer
@@ -200,6 +229,7 @@ The tools in `tools/` make the parts of a pack from the game's files (extracted 
 - [plume](https://github.com/renderbag/plume): the rendering back end (modified version is stored in this repository)
 - [uam](https://github.com/devkitPro/uam), with Mesa's GLSL compiler: the deko3d shader compiler (modified version is stored in this repository)
 - AMD FidelityFX Super Resolution 3.1 (modded version) and 1.0
+- Frame generation (off by default): our own passes, after AMD FidelityFX Frame Interpolation and Optical Flow (MIT)
 - PowerPC instruction tests of [Xenia Canary](https://github.com/xenia-canary/xenia-canary)
 - FFmpeg, fmt, spdlog, toml++, inja, nlohmann/json, CLI11, SIMDe, libmspack, o1heap, xxHash, zstd, stb, utfcpp,
   tiny-AES-c, aes_128, smol-v, volk, Vulkan-Headers, VulkanMemoryAllocator
@@ -218,6 +248,6 @@ Each keeps its own licence in its folder.
 - [@fincs](https://github.com/fincs) for deko3d and uam
 - [@devkitPro](https://github.com/devkitPro) and switchbrew for devkitA64 and libnx
 - [@StevenSND](https://github.com/StevensND) for the Horizon layer of the ReXGlue fork
-- AMD for FidelityFX Super Resolution
+- AMD for FidelityFX Super Resolution, Frame Interpolation and Optical Flow
 - the CosmoFF group for the Polish translation
 - Claude for porting this

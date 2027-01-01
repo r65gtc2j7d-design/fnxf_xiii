@@ -25,6 +25,8 @@ struct Page {
 // options alone rule, the same in both modes, as before.
 void SetPages(const Page &handheld, const Page &docked, bool docked_now);
 bool HasPages();
+// perf/exact-cpu (2026-12-31): the menu in play changed a page's frame interval (the page's other settings are the start's).
+void SetInterval(bool docked, int interval);
 Page PageOf(bool docked);
 
 // The mode as the game should take it now: Reverse-NX's when its overlay rules, else the console's

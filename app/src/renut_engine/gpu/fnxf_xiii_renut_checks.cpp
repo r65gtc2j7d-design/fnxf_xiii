@@ -12,6 +12,7 @@ void QueueKickFlush() {
   ::renut::gpu::render_thread::Queue([] {
     namespace rtw = ::renut::gpu::rtw;
     // fnxf_xiii (2026-11-05, seen14): the kick item's fills timed for [rtwork] (seen13: in "everything else")
+    ::renut::gpu::CheckEarlyReadsLocked();  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks = 2)
     rtw::Timed(rtw::kKickVertexFills, [] { ::renut::gpu::FlushVertexFillsLocked(); });
     rtw::Timed(rtw::kKickTextureFills, [] { ::renut::gpu::FlushTextureFillsLocked(); });
     ::renut::gpu::Video::KickLocked();  // fnxf_xiii (2026-10-19): the ring cleaner and the kick submits

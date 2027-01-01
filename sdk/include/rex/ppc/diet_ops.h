@@ -359,4 +359,62 @@ inline bool GeZeroAnyMode(double a) noexcept {
   return b <= 0x7FF0000000000000ull || b == 0x8000000000000000ull;
 }
 
+/// perf/exact-cpu (2026-12-30): the forms tools/float_modes.py writes for scalar statements left in vector code. The same idea
+/// as above, for operands the pass has proven (a value that came from a single, so never a denormal double), with one test,
+/// and with the rare case done in place: a call would cost the code around it its registers, and a leaf function its lack
+/// of a frame. The rounding must be to nearest, as it is in vector code (float_modes.py leaves the others alone).
+namespace detail {
+#if defined(__aarch64__)
+#define REX_ANY_MODE_COLD(NAME, T, OPS, R, ...)                                                                       \
+  inline T NAME(__VA_ARGS__) noexcept {                                                                               \
+    T r;                                                                                                              \
+    uint64_t mode, off;                                                                                               \
+    asm volatile("mrs %[mode], fpcr\n\tand %[off], %[mode], #0xfffffffffeffffff\n\tmsr fpcr, %[off]\n\t" OPS             \
+                 "\n\tmsr fpcr, %[mode]"                                                                              \
+                 : [r] "=&w"(r), [mode] "=&r"(mode), [off] "=&r"(off)                                                 \
+                 : R);                                                                                                \
+    return r;                                                                                                         \
+  }
+#define REX_ANY_MODE_IN(a) [a] "w"(a)
+REX_ANY_MODE_COLD(WidenCold, double, "fcvt %d[r], %s[f]", REX_ANY_MODE_IN(f), float f)
+REX_ANY_MODE_COLD(NarrowCold, float, "fcvt %s[r], %d[d]", REX_ANY_MODE_IN(d), double d)
+REX_ANY_MODE_COLD(RoundCold, double, "fcvt %s[r], %d[d]\n\tfcvt %d[r], %s[r]", REX_ANY_MODE_IN(d), double d)
+#undef REX_ANY_MODE_IN
+#undef REX_ANY_MODE_COLD
+#else
+inline double WidenCold(float f) noexcept { return SingleToDoubleSlow(std::bit_cast<uint32_t>(f)); }
+inline float NarrowCold(double d) noexcept { return DoubleToSingleSlow(d); }
+inline double RoundCold(double d) noexcept {
+  return SingleToDoubleSlow(std::bit_cast<uint32_t>(DoubleToSingleSlow(d)));
+}
+#endif
+}  // namespace detail
+
+/// lfs: a denormal single has twice its bits, less one, below 2^24 (and 2^-126, which may go the same way).
+inline double WidenAnyMode(float f) noexcept {
+  if ((uint32_t(std::bit_cast<uint32_t>(f) << 1) - 1u) >> 24 == 0) [[unlikely]]
+    return detail::WidenCold(f);
+  return double(f);
+}
+
+/// 0 < |d| < 2^-126, for any d but a denormal double: only there can the rounding to single flush its result.
+inline bool TinyForSingle(double d) noexcept {
+  return uint32_t(std::bit_cast<uint64_t>(d) >> 52 & 0x7FF) - 1u < 896u;
+}
+
+/// stfs of a value that is no denormal double.
+inline float NarrowAnyMode(double d) noexcept {
+  if (TinyForSingle(d)) [[unlikely]]
+    return detail::NarrowCold(d);
+  return float(d);
+}
+
+/// The rounding to single at the end of a single-precision operation, or frsp, of a value that is no denormal double: a sum,
+/// product, quotient or fused multiply-add of singles is 0 or at least 2^-298 in size.
+inline double RoundAnyMode(double d) noexcept {
+  if (TinyForSingle(d)) [[unlikely]]
+    return detail::RoundCold(d);
+  return double(float(d));
+}
+
 }  // namespace rex::ppc

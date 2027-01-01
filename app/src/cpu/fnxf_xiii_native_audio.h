@@ -66,7 +66,12 @@ inline float AsFloat(uint32_t u) {
 
 // sub_829C7260(r3 = the filter): one channel. [r3+0] input, [r3+4] output, [r3+8] low state, [r3+12] band state,
 // [r3+16] samples, [r3+24] mode (0 low, 1 band, 2 high, else notch), [r3+28] f (float), [r3+32] q (float).
-template <class Ctx> void FilterMono(Ctx &ctx, uint8_t *base) {
+// `blocks` (perf/exact-cpu, fnxf_xiii_native_audio_fast.h) may do the first samples faster, all but the last one, which
+// leaves the registers as the original does; it returns how many it did.
+struct NoBlocks {
+  template <class... A> uint32_t operator()(A &&...) const { return 0; }
+};
+template <class Ctx, class Blocks = NoBlocks> void FilterMono(Ctx &ctx, uint8_t *base, Blocks blocks = {}) {
   const uint32_t s = ctx.r3.u32;
   const uint32_t f_bits = LoadU(base, s + 28), q_bits = LoadU(base, s + 32);
   const uint32_t low_p = LoadU(base, s + 8), band_p = LoadU(base, s + 12), n = LoadU(base, s + 16);
@@ -83,7 +88,9 @@ template <class Ctx> void FilterMono(Ctx &ctx, uint8_t *base) {
   uint64_t r9 = in, r10 = n;
   if (n != 0) {
     r9 = uint64_t(in) - uint64_t(out);
-    for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t first = blocks(base, in, out, n, mode, AsFloat(f_bits), AsFloat(q_bits), f13, f0);
+    out += first * 4;
+    for (uint32_t i = first; i < n; ++i) {
       // fsubs f9 = x - low; fnmsubs f12 = f9 - q * band; fmadds band = f12 * f + band; fmadds low = band * f + low
       const double x = ToD(LoadF(base, uint32_t(r9 + out)));
       f9 = ToD(ToS(FsubD(x, f13)));
@@ -144,7 +151,7 @@ template <class Ctx> void FilterMono(Ctx &ctx, uint8_t *base) {
 
 // sub_829C7178(r3 = the filter): interleaved channels. [r3+0] input, [r3+4] output, [r3+8] low states, [r3+12] band
 // states (one per channel), [r3+16] samples in all, [r3+20] channels, [r3+24] mode, [r3+28] f, [r3+32] q.
-template <class Ctx> void FilterInterleaved(Ctx &ctx, uint8_t *base) {
+template <class Ctx, class Blocks = NoBlocks> void FilterInterleaved(Ctx &ctx, uint8_t *base, Blocks blocks = {}) {
   ctx.r12.u64 = ctx.lr;
   const uint32_t s = ctx.r3.u32;
   const uint32_t f_bits = LoadU(base, s + 28), q_bits = LoadU(base, s + 32);
@@ -167,6 +174,10 @@ template <class Ctx> void FilterInterleaved(Ctx &ctx, uint8_t *base) {
   if (frames != 0) {
     r30 = uint32_t(channels << 2);
     r3 = uint64_t(in) - uint64_t(out0);
+    if (const uint32_t first = blocks(base, in, out0, low, band, channels, frames, mode, AsFloat(f_bits), AsFloat(q_bits))) {
+      r6 += uint64_t(first) * r30;
+      frames -= first;
+    }
     for (;;) {
       r11 = 32;
       cr6_unsigned = true;

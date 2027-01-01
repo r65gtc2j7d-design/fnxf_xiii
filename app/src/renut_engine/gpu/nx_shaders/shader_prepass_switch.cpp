@@ -45,6 +45,7 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_shader_prepass, true, "fnxf_xiii",
                     "them with uam (once; resumable)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(bool, fnxf_xiii_gpu_bool_spec);
+REXCVAR_DECLARE(bool, fnxf_xiii_frame_generation_ready);  // render/fgen.cpp (2026-12-31)
 REXCVAR_DECLARE(int32_t, fnxf_xiii_fsr3);  // render/fsr3.cpp (2026-11-16: the motion-vector twins)
 REXCVAR_DEFINE_BOOL(fnxf_xiii_prepass_compile, true, "fnxf_xiii",
                     "Switch: the pre-pass compiles the shaders with uam (false: it only finds and translates them; the "
@@ -495,7 +496,7 @@ void RunSwitchShaderPrepass(const std::string &game_root) {
                           fnxf_xiii::renut_gpu::ShaderDataPath("fnxf_xiii_variants_release.txt").string()};
   // fnxf_xiii (2026-11-16): with FSR 3.1 on (the boot menu has set it by now) the variants' motion-vector twins too
   // (in no list, shader_prepass.h).
-  config.motion = REXCVAR_GET(fnxf_xiii_fsr3) != 0;
+  config.motion = REXCVAR_GET(fnxf_xiii_fsr3) != 0 || REXCVAR_GET(fnxf_xiii_frame_generation_ready);
   // fnxf_xiii (2026-11-21): and those of the other mode's page (Handheld / Docked): a page with FSR 3.1 has its twins
   // compiled though this start is in the other mode, so starting in that mode compiles nothing.
   const int fsr3_modes = BootMenuFsr3Modes();

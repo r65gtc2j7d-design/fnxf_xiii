@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <rex/ab_trial.h>
 #include <rex/cvar.h>
 
 #include "renut_engine/gpu/guest/callbacks.h"
@@ -29,6 +30,7 @@
 #include "renut_engine/gpu/fnxf_xiii_renut_tuning.h"
 #include "fnxf_xiii_once.h"  // fnxf_xiii (2026-12-16)
 #include "renut_engine/gpu/line_compare.h"
+#include "renut_engine/gpu/backend/capture_lines.h"
 
 // fnxf_xiii (2026-10-20, from sa2-nx): see SnapshotKind below.
 REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_snapshot_deltas, true, "Game/Enhancements",
@@ -58,6 +60,12 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_neon_compare, true, "Game/Enhancements",
                     "Renut's renderer on the Switch: the device chunks of the delta chain and the pushed shared "
                     "constants' lines are compared 64 bytes at a time with NEON (four 128-bit loads a side) instead of "
                     "eight 64-bit words, which GCC left scalar. Off: the 64-bit words")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// perf/exact-cpu (2026-12-30): see backend/capture_lines.h.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_capture_lines, true, "Game/Enhancements",
+                    "Renut's renderer (fnxf_xiii_renut_snapshot_deltas_narrow, fnxf_xiii_renut_neon_compare): the lines of the "
+                    "device a draw compares give one mask instead of a branch every four lines, and what differs is copied "
+                    "in place. The same deltas")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_snapshot_deltas_verify, false, "Game/Enhancements",
                     "Tests (fnxf_xiii_renut_snapshot_deltas): every draw also keeps the whole copy, and the render thread "
@@ -107,6 +115,7 @@ struct DrawCapture {
   float color[4] = {};
   float depth = 0.0f;
   u32 stencil = 0;
+  u32 source_va = 0;  // a resolve's (perf/exact-cpu, 2026-12-31)
   u32 dest_texture_va = 0, dest_level = 0, dest_slice = 0;
   i32 dest_x = 0, dest_y = 0;
   d3d::TextureFetchConstant dest_format{};
@@ -146,6 +155,20 @@ public:
       if (!taken.empty()) {
         DrawCapture *capture = taken.back();
         taken.pop_back();
+        // perf/exact-cpu (2026-12-31): the render thread wrote or read the next one last: its lines are in the other core's cache. Asked
+        // for now, for writing, they are here when the next draw fills them.
+        if (!taken.empty()) {
+          DrawCapture *next = taken.back();
+          for (size_t at = 0; at < sizeof(DrawCapture); at += 64)
+            __builtin_prefetch(reinterpret_cast<const char *>(next) + at, 1, 3);
+          if (next_state_)
+            for (size_t at = 0; at < 8 * 64; at += 64)
+              __builtin_prefetch(next_state_ + at, 1, 3);
+          // The one after: its fields are read to find its bytes (a line this thread then has too).
+          next_state_ = taken.size() > 1 ? taken[taken.size() - 2]->state.data() : nullptr;
+        } else {
+          next_state_ = nullptr;
+        }
         return capture;
       }
       return new DrawCapture();
@@ -197,6 +220,7 @@ private:
   static constexpr size_t kBatch = 32;      // fnxf_xiii (from sa2-nx): captures a thread takes or gives back at once
   std::mutex mutex_;
   std::vector<DrawCapture *> free_;
+  const u8 *next_state_ = nullptr;  // the bytes of the capture before the last of chain_taken_
   std::vector<DrawCapture *> chain_taken_;   // fnxf_xiii (from sa2-nx): under g_delta.mutex
   std::vector<DrawCapture *> render_given_;  // fnxf_xiii (from sa2-nx): the render thread's
 };
@@ -285,8 +309,23 @@ struct DeltaHeader {
   uint64_t chunks[2];  // chunk i follows: bit i % 64 of word i / 64
   uint64_t vs, ps;     // the float constant groups that follow (bit 63 - group), the vertex shader's first
 };
-// The most a delta holds: every chunk and every group.
-constexpr size_t kDeltaMaxBytes = sizeof(DeltaHeader) + d3d::kDeviceSnapshotSize;
+// The most a delta holds: every chunk and every group (and what capture_lines.h writes past a last chunk).
+constexpr size_t kDeltaMaxBytes = sizeof(DeltaHeader) + d3d::kDeviceSnapshotSize + kDeltaUnitBytes;
+namespace lines = capture_lines;
+static_assert(lines::kVertexF == kDeltaVertexF && lines::kPixelF == kDeltaPixelF && lines::kTail == kDeltaTailBegin &&
+              lines::kSize == d3d::kDeviceSnapshotSize && lines::kFetch == kDeltaUnreadEnd &&
+              lines::kPacketsEnd == kDeltaPrivateUnreadBegin && lines::kBound == kDeltaPrivateUnreadEnd &&
+              lines::kLines == kDeltaReadChunks.count && lines::kRoom == kDeltaMaxBytes &&
+              sizeof(lines::Header) == sizeof(DeltaHeader));
+static_assert([] {  // its places and numbers are the list's
+  for (u32 k = 0; k < lines::kLines; ++k) {
+    const u32 i = kDeltaReadChunks.index[k];
+    if (lines::kPlaces.at[k] != DeltaChunkOffset(i) ||
+        i != (k < 24 ? lines::kFetchNumber + k : lines::kBoundNumber + k - 24))
+      return false;
+  }
+  return true;
+}());
 
 // Calls f(first, count) for each run of consecutive groups in an m_Pending mask (bit 63 - group).
 template <typename F>
@@ -318,7 +357,7 @@ struct DeltaChain {
   uint64_t vs = 0, ps = 0;              // groups whole captures consumed since its last draw: they follow
   uint64_t deltas = 0, rebases = 0, bytes = 0, chunks = 0, groups = 0;  // the 10 s report's
   uint64_t whole = 0;  // fnxf_xiii (from sa2-nx): whole captures outside the chain (Begin*Vertices draws), under the lock too
-  alignas(64) u8 shadow[d3d::kDeviceSnapshotSize];  // the device at its last draw (the chunks)
+  alignas(64) u8 shadow[lines::kRoundSize];  // the device at its last draw (the chunks)
 };
 DeltaChain g_delta;
 
@@ -350,6 +389,18 @@ bool CaptureBatchesOn() {
 bool NeonCompareOn() {
   static std::atomic<int8_t> on{-1};  // fnxf_xiii (2026-12-16): fnxf_xiii_once.h
   return fnxf_xiii::OnceFlag(on, [] { return REXCVAR_GET(fnxf_xiii_renut_neon_compare); });
+}
+bool CaptureLinesOn() {  // perf/exact-cpu (2026-12-30): capture_lines.h
+#if defined(__aarch64__)
+  static std::atomic<int8_t> on{-1};
+  return fnxf_xiii::OnceFlag(on, [] {
+           return REXCVAR_GET(fnxf_xiii_renut_capture_lines) && REXCVAR_GET(fnxf_xiii_renut_neon_compare) &&
+                  REXCVAR_GET(fnxf_xiii_renut_snapshot_deltas_narrow);
+         }) &&
+         !RexAbFlipped(kRexAbCaptureLines);
+#else
+  return false;
+#endif
 }
 bool DeltasNarrowOn() {
   static std::atomic<int8_t> on{-1};  // fnxf_xiii (2026-12-16): fnxf_xiii_once.h
@@ -539,8 +590,14 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
       out.resize(kDeltaMaxBytes);  // once per pooled capture: written below, never cleared
     u8 *const begin = out.data();
     u8 *to = begin + sizeof(DeltaHeader);
-    DeltaHeader h{};
     u32 chunks = 0;
+#if defined(__aarch64__)
+    if (CaptureLinesOn()) {
+      to = lines::Write(bytes, c.shadow, vs, ps, begin, &chunks);
+    } else
+#endif
+    {
+    DeltaHeader h{};
     const DeltaChunkList &list = DeltasNarrowOn() ? kDeltaReadChunks : kDeltaAllChunks;
     const bool neon = NeonCompareOn();  // fnxf_xiii (from sa2-nx) (fnxf_xiii_renut_neon_compare)
     for (u32 k = 0; k < list.count; ++k) {
@@ -578,6 +635,7 @@ DrawCapture *CaptureDelta(u32 device_va, const DrawCall &call) {
     h.vs = vs;
     h.ps = ps;
     std::memcpy(begin, &h, sizeof(h));
+    }
     capture->snapshot = SnapshotKind::Delta;
     ++c.deltas;
     c.bytes += uint64_t(to - begin);
@@ -759,6 +817,57 @@ void QueueClear(u32 device_va, u32 flags, const ClearRect *rect, const float col
   });
 }
 
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs): a resolve of sample 0 leaves a place for the next one. When the
+// game's next resolve is of the same target's sample 1 and nothing was queued in between, it is left there instead of queued,
+// as long as the render thread has not looked yet: it then runs in the same item, right after the first, as it would have
+// from the queue.
+namespace {
+struct ResolveJoin {
+  enum : uint32_t { kFree, kOpen, kJoined, kTaken };
+  std::atomic<uint32_t> state{kFree};
+  DrawCapture *second = nullptr;  // written before kJoined
+};
+constexpr uint32_t kResolveJoins = 16;
+struct ResolveJoins {  // a queueing thread's
+  ResolveJoin slots[kResolveJoins];
+  uint32_t next = 0;
+  ResolveJoin *open = nullptr;  // the last resolve's place, while nothing is queued behind it
+  uint64_t position = 0;        // the queue's next position right behind that resolve
+  u32 flags = 0;
+};
+thread_local ResolveJoins *t_resolve_joins = nullptr;  // never freed: the render thread may still look at one
+
+// The render thread's running resolve item.
+struct RunningResolve {
+  ResolveJoin *join = nullptr;
+  DrawCapture *second = nullptr;
+} g_running_resolve;
+
+void TakeResolveJoin() {
+  RunningResolve &r = g_running_resolve;
+  if (ResolveJoin *const join = std::exchange(r.join, nullptr)) {
+    if (join->state.exchange(ResolveJoin::kTaken, std::memory_order_acq_rel) == ResolveJoin::kJoined)
+      r.second = join->second;
+    join->state.store(ResolveJoin::kFree, std::memory_order_release);
+  }
+}
+
+void RunResolve(DrawCapture *args) {
+  const ScopedSurfaces surfaces(args->surfaces);  // fnxf_xiii
+  ResolveStateLocked(args->source_va, args->flags, args->has_rect ? &args->rect : nullptr,
+                     args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
+                     args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
+                     args->has_color ? args->color : nullptr, args->depth, args->stencil);
+}
+
+constexpr u32 kResolveSourceMask = 0x7, kResolveSampleMask = 0x70, kResolveClearMask = 0x300;
+} // namespace
+
+bool ResolveFollowedLocked() {
+  TakeResolveJoin();
+  return g_running_resolve.second != nullptr;
+}
+
 void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 dest_texture_va,
                   i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                   const float clear_color[4], float clear_depth, u32 clear_stencil) {
@@ -770,7 +879,7 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   // The destination header as it is now: the game often builds it on the
   // stack (as for recorded resolves).
   DrawCapture *args = g_capture_pool.Take();  // fnxf_xiii (2026-10-19): pooled, see DrawCapture
-  args->state.assign(device, device + d3d::kDeviceSnapshotSize);
+  args->source_va = ResolveSourceVa(device, flags);  // perf/exact-cpu (2026-12-31): not the whole device, see draw.h
   SnapSurfaces(device, args->surfaces);  // fnxf_xiii
   args->has_rect = source_rect != nullptr;
   args->rect = source_rect ? *source_rect : ClearRect{};
@@ -789,14 +898,51 @@ void QueueResolve(u32 device_va, u32 flags, const ClearRect *source_rect, u32 de
   args->dest_slice = dest_slice;
   args->depth = clear_depth;
   args->stencil = clear_stencil;
-  render_thread::Queue([args] {
-    const ScopedSurfaces surfaces(args->surfaces);  // fnxf_xiii
-    ResolveStateLocked(args->state.data(), args->flags, args->has_rect ? &args->rect : nullptr,
-                       args->dest_texture_va, args->has_dest_format ? &args->dest_format : nullptr,
-                       args->dest_x, args->dest_y, args->dest_level, args->dest_slice,
-                       args->has_color ? args->color : nullptr, args->depth, args->stencil);
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs)
+  ResolveJoin *join = nullptr;
+  if (fnxf_xiii::renut_gpu::ResolvePairsOn()) {
+    if (!t_resolve_joins)
+      t_resolve_joins = new ResolveJoins;
+    ResolveJoins &joins = *t_resolve_joins;
+    const u32 sample = flags & kResolveSampleMask, source = flags & kResolveSourceMask;
+    if (ResolveJoin *const open = std::exchange(joins.open, nullptr);
+        open && sample == 0x20 && !(flags & kResolveClearMask) && source == (joins.flags & kResolveSourceMask) &&
+        render_thread::NextPosition() == joins.position) {
+      open->second = args;
+      uint32_t expected = ResolveJoin::kOpen;
+      if (open->state.compare_exchange_strong(expected, ResolveJoin::kJoined, std::memory_order_release,
+                                              std::memory_order_relaxed))
+        return;  // the item before runs it
+    }
+    if (sample == 0x10 && source < 4 && !(flags & kResolveClearMask)) {
+      ResolveJoin &slot = joins.slots[joins.next % kResolveJoins];
+      if (slot.state.load(std::memory_order_acquire) == ResolveJoin::kFree) {
+        ++joins.next;
+        slot.state.store(ResolveJoin::kOpen, std::memory_order_relaxed);
+        join = &slot;
+      }
+    }
+  }
+  const uint64_t before = render_thread::NextPosition();
+  render_thread::Queue([args, join] {
+    g_running_resolve = {join, nullptr};
+    RunResolve(args);
     g_capture_pool.Give(args, true);
+    TakeResolveJoin();
+    if (DrawCapture *const second = std::exchange(g_running_resolve.second, nullptr)) {
+      RunResolve(second);
+      FlushHeldResolveLocked();
+      g_capture_pool.Give(second, true);
+      Video::SoftKickLocked();  // as after each of the two
+    }
+    Video::SoftKickLocked();  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks)
   });
+  if (join && render_thread::NextPosition() == before + 1) {  // this resolve's position is 'before': no other push since
+    ResolveJoins &joins = *t_resolve_joins;
+    joins.open = join;
+    joins.position = before + 1;
+    joins.flags = flags;
+  }
 }
 
 } // namespace renut::gpu

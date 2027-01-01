@@ -133,6 +133,7 @@ function(renut_gpu_setup TARGET)
         # The host device, the frame and the render thread.
         ${RENUT_GPU_DIR}/backend/backend.cpp
         ${RENUT_GPU_DIR}/backend/compile_notice.cpp  # fnxf_xiii (2026-10-22)
+        ${RENUT_GPU_DIR}/backend/game_menu.cpp  # perf/exact-cpu (2026-12-31): the settings menu in play
         ${RENUT_GPU_DIR}/backend/achievement_popup.cpp  # fnxf_xiii (2026-10-23)
         ${RENUT_GPU_DIR}/backend/popup_compose.cpp  # fnxf_xiii (2026-10-23)
         ${RENUT_GPU_DIR}/backend/gpu_profile.cpp
@@ -168,6 +169,7 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/render/pipeline.cpp
         ${RENUT_GPU_DIR}/render/shader_library.cpp
         ${RENUT_GPU_DIR}/render/fsr1.cpp  # fnxf_xiii (2026-10-25, FSR 1's RCAS)
+        ${RENUT_GPU_DIR}/render/fgen.cpp  # perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation)
         ${RENUT_GPU_DIR}/render/fsr3.cpp  # fnxf_xiii (2026-11-06, FSR 3.1 with the scene's motion vectors)
         ${RENUT_GPU_DIR}/render/surfaces.cpp
         ${RENUT_GPU_DIR}/render/texture_layout.cpp
@@ -177,15 +179,25 @@ function(renut_gpu_setup TARGET)
 
     renut_host_shader(${TARGET} present_vs vs_6_0)
     renut_host_shader(${TARGET} present_ps ps_6_0)
+    renut_host_shader(${TARGET} present_copy_ps ps_6_0)  # perf/exact-cpu (2026-12-29): fnxf_xiii_deko3d_present_copy
     renut_host_shader(${TARGET} notice_ps ps_6_0)  # fnxf_xiii (2026-10-22): backend/compile_notice.cpp
     renut_host_shader(${TARGET} popup_ps ps_6_0)  # fnxf_xiii (2026-10-23): backend/achievement_popup.cpp
+    renut_host_shader(${TARGET} fgen_motion_ps ps_6_0)  # perf/exact-cpu (2026-12-31): render/fgen.cpp
+    renut_host_shader(${TARGET} fgen_keep_ps ps_6_0)
+    renut_host_shader(${TARGET} fgen_aim_ps ps_6_0)
+    renut_host_shader(${TARGET} fgen_mix_ps ps_6_0)
     renut_host_shader(${TARGET} depth_resolve_ps ps_6_0)
     renut_host_shader(${TARGET} depth_resolve_ms_ps ps_6_0)
+    renut_host_shader(${TARGET} depth_words_ps ps_6_0)  # perf/exact-cpu (2026-12-29): fnxf_xiii_deko3d_shadow_words_direct
+    renut_host_shader(${TARGET} shadow_gather_check_ps ps_6_0)  # perf/exact-cpu (2026-12-31): fnxf_xiii_diag_shadow_words_verify
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_copy_ps ps_6_0)  # fnxf_xiii (2026-10-18)
     renut_host_shader(${TARGET} resolve_copy_ms_ps ps_6_0)  # fnxf_xiii: one sample of a multisampled target
+    renut_host_shader(${TARGET} resolve_pair_ps ps_6_0)  # perf/exact-cpu (2026-12-29): fnxf_xiii_deko3d_resolve_pairs
     # fnxf_xiii (2026-10-25, fnxf_xiii_renut_upscale_filter): Renut's upscalers.
     renut_host_shader(${TARGET} lanczos2_ps ps_6_0)
+    renut_host_shader(${TARGET} lanczos2_table_ps ps_6_0)  # perf/exact-cpu (2026-12-31): fnxf_xiii_lanczos_table
+    renut_host_shader(${TARGET} lanczos_table_ps ps_6_0)
     renut_host_shader(${TARGET} upscale_l15_ps ps_6_0)
     renut_host_shader(${TARGET} upscale_bilinear_ps ps_6_0)  # fnxf_xiii (2026-10-25): filter 4
     renut_host_shader(${TARGET} fullscreen_vs vs_6_0)  # fnxf_xiii (2026-10-25): render/fsr1.cpp's RCAS pass

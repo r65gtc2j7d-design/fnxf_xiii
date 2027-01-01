@@ -42,6 +42,8 @@ if(NOT TARGET rexglue_switch_startup)
         # FPS and resolution for the console overlays (SaltyNX) and Reverse-NX reading.
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_saltynx.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_apm.cpp"
+        # fnxf_xiii (2026-12-28): the NRO's code and read-only data on 2 MB blocks (fnxf_xiii_code_blocks).
+        "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_code_blocks.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/../src/ui/switch_vulkan_stubs.c")
     # switch_perf.cpp registers every thread (the profiler needs their handles)
     # by wrapping libnx's threadCreate/threadClose, which pthread goes through.
@@ -52,7 +54,7 @@ if(NOT TARGET rexglue_switch_startup)
         "LINKER:--wrap=threadCreate,--wrap=threadClose"
         "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
         "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
-        "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer"
+        "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer,--wrap=nwindowDequeueBuffer"
         "LINKER:--wrap=svcSleepThread")
 endif()
 

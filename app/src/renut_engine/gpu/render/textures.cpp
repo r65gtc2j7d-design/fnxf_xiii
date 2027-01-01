@@ -46,6 +46,9 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_log, false, "Game/Renut",
                     "fnxf_xiii diagnostic: log every new texture ([texnew]) and texture kind, every resolve destination "
                     "([resolvedest]) and memexport stream ([export]), the front buffers and the shadow textures put "
                     "together from resolves");
+REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_shadow_words_verify, false, "Game/Diagnostics",
+                    "Diagnostic: the shadow cascades drawn in place (fnxf_xiii_deko3d_shadow_words_direct) are compared, "
+                    "now and then, with what was drawn before it, byte for byte ([shadow check] in the log)");
 REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_no_export_adopt, false, "Game/Diagnostics",
                     "Diagnostic: a texture made from memexport windows on the GPU is uploaded again from guest memory "
                     "once the results are there, as before 2026-11-05 (textures.cpp, HostTexture::export_adopt)")
@@ -1288,7 +1291,7 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
     t.depth = 1;
     break;
   }
-  if (render_target)
+  if (render_target || t.composite_target)  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct)
     desc.flags |= plume::RenderTextureFlag::RENDER_TARGET;
   // fnxf_xiii (2026-10-20): whether the game uses stacked (2D array) or volume textures at all, once each (SASRT's
   // deko3d findings: plume's 2D view of a 2D array, and 3D images; docs/deko3d-port-faq.md).
@@ -1353,6 +1356,10 @@ void Retire(HostTexture &t) {
   t.level0_slot = UINT32_MAX;
   Video::RetireLocked(std::move(t.level0_view));
   Video::RetireLocked(std::move(t.copy_framebuffer));  // fnxf_xiii (2026-10-18)
+  Video::RetireLocked(std::move(t.pair_framebuffer));  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs)
+  t.pair_serial = 0;
+  t.serial = NextTextureSerial();
+  ForgetHeldResolveLocked(t);
   if (t.mips_pending_set) {  // fnxf_xiii (2026-11-08, fnxf_xiii_lazy_resolve_mips)
     t.mips_pending_set = false;
     --g_mips_pending;
@@ -1472,20 +1479,137 @@ bool CompositeCoversAll(const TextureFetch &fetch, const HostTexture &t, const C
   return covered >= height;
 }
 
+// perf/exact-cpu (2026-12-30, fnxf_xiii_diag_shadow_words_verify): one assembly in 30 whose parts were drawn in place is also
+// drawn the way it was before, part by part, in the same command list; both are read back and compared some frames later.
+struct ShadowCheck {
+  std::unique_ptr<plume::RenderBuffer> direct, before[2];
+  uint32_t w = 0, h[2] = {}, row[2] = {}, height = 0, texels = 0;
+  uint64_t frame = 0;
+  bool words = false, waiting = false;
+};
+
+void ShadowCheckRead(HostTexture *t, plume::RenderBuffer *to, uint32_t w, uint32_t h, uint32_t texels) {
+  TransitionTextureLocked(t, plume::RenderTextureLayout::COPY_SOURCE);
+  const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
+  State().command_list->copyTextureRegion(
+      plume::RenderTextureCopyLocation::PlacedFootprint(to, t->host_format, w, h, 1, texels),
+      plume::RenderTextureCopyLocation::Subresource(t->texture.get(), 0, 0), 0, 0, 0, &box);
+}
+
+void ShadowCheckLocked(HostTexture &t, CompositePart *parts, uint32_t count, uint32_t direct) {
+  static ShadowCheck c;
+  static uint64_t seen[2] = {}, checked[2] = {}, differ[2] = {}, pixels = 0, set = 0;
+  if (c.waiting) {
+    if (g_frame < c.frame + 8)
+      return;
+    c.waiting = false;
+    const auto *a = static_cast<const uint8_t *>(c.direct->map());
+    uint64_t wrong = 0;
+    uint32_t x0 = 0, y0 = 0, va = 0, vb = 0;
+    for (uint32_t i = 0; a && i < 2; ++i) {
+      const auto *b = static_cast<const uint8_t *>(c.before[i]->map());
+      uint32_t first = 0;
+      if (b)
+        std::memcpy(&first, b, 4);
+      for (uint32_t y = 0; b && y < c.h[i]; ++y)
+        for (uint32_t x = 0; x < c.w; ++x) {
+          uint32_t p, q;
+          std::memcpy(&p, a + (size_t(c.row[i] + y) * c.texels + x) * 4, 4);
+          std::memcpy(&q, b + (size_t(y) * c.texels + x) * 4, 4);
+          ++pixels;
+          set += q != first;
+          if (p != q && !wrong++)
+            x0 = x, y0 = c.row[i] + y, va = p, vb = q;
+        }
+      if (b)
+        c.before[i]->unmap();
+    }
+    if (a)
+      c.direct->unmap();
+    ++checked[c.words];
+    differ[c.words] += wrong != 0;
+    if (wrong)
+      RGPU_WARN("[shadow check] {}: {} pixels differ, the first at {} {}: {:08X} in place, {:08X} before",
+                c.words ? "words" : "depth", wrong, x0, y0, va, vb);
+    if ((checked[0] + checked[1]) % 20 == 0)
+      RGPU_INFO("[shadow check] depth: {} compared, {} differ; words: {} compared, {} differ; {} pixels, {} not background",
+                checked[0], differ[0], checked[1], differ[1], pixels, set);
+    return;
+  }
+  // The depth and the words in turn: the depth drawn as before takes the image away from the words.
+  const bool words = parts[0].words;
+  if (direct != count || count != 2 || ((++seen[words] / 30) & 1) != words || seen[words] % 30)
+    return;
+  auto &s = State();
+  const uint32_t w = t.scale.Size(t.width), h = t.scale.Size(t.height), texels = (w + 63) & ~63u;
+  c.words = words;
+  c.w = w;
+  c.texels = texels;
+  c.direct = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(texels) * h * 4));
+  if (!c.direct)
+    return;
+  ShadowCheckRead(&t, c.direct.get(), w, h, texels);
+  for (uint32_t i = 0; i < 2; ++i) {
+    HostTexture &d = *parts[i].dest;
+    if (words)
+      EnsureDepthWordsLocked(d);
+    else
+      DepthHandOverMaterialiseLocked(d);
+    HostTexture *source = words ? d.words.get() : &d;
+    const uint32_t ph = d.scale.Size(d.height);
+    c.row[i] = u32(t.scale.Coord(int32_t(parts[i].y)));
+    c.h[i] = ph;
+    c.before[i] = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(texels) * ph * 4));
+    if (!source || !source->texture || !c.before[i] || d.scale.Size(d.width) != w || c.row[i] + ph > h) {
+      RGPU_WARN("[shadow check] part {} cannot be compared", i);
+      return;
+    }
+    ShadowCheckRead(source, c.before[i].get(), w, ph, texels);
+    TransitionTextureLocked(source, plume::RenderTextureLayout::SHADER_READ);
+  }
+  c.frame = g_frame;
+  c.waiting = true;
+}
+
 // Copies the parts' content into 't' when one has resolved since (or once a frame).
 void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
   uint64_t key = g_frame * 0x9E3779B97F4A7C15ull;
   for (uint32_t i = 0; i < count; ++i)
     key += parts[i].dest->resolves * (i + 1) + uintptr_t(parts[i].dest);
+  if (t.pair >= 0 && ShadowPairStaleLocked(t)) {
+    t.pair = -1;
+    t.composite_copied = ~0ull;
+  }
   if (t.composite_copied == key)
     return;
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs): both halves lie one after the other in memory already: the texture is
+  // read there, nothing is drawn.
+  t.pair = -1;
+  if (count == 2 && parts[0].words == parts[1].words && t.composite_target) {
+    const uint32_t a = parts[0].y ? 1 : 0;
+    if (parts[a].y == 0 && parts[1 - a].y == parts[a].dest->height && parts[1 - a].y * 2 == t.height &&
+        ShadowPairBindLocked(t, *parts[a].dest, *parts[1 - a].dest, parts[0].words)) {
+      t.drs_code = parts[0].dest->drs_code;
+      if (REXCVAR_GET(fnxf_xiii_diag_shadow_words_verify) && ShadowPairDrawLocked(t))
+        ShadowCheckLocked(t, parts, 2, 2);
+      if (t.pair >= 0) {
+        t.composite_copied = key;
+        t.resolve_signature = 0;
+        ++g_texture_epoch;
+        return;
+      }
+    }
+  }
   // fnxf_xiii (2026-11-08): a depth resolve left in its target's image (the depth hand-over) is drawn into its texture
   // first: the copy read the texture, which never had it. The shadow cascades' 1024x2048 24_8 texture was all 1.0
   // (far): no real-time shadows (characters, monsters) anywhere. (The words path draws it in EnsureDepthWordsLocked.)
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): drawn in place instead when it can be (made 9): it
+  // stays in its target's image for its words, which the game reads next.
   int made[8] = {};
   for (uint32_t i = 0; i < count; ++i)
     if (!parts[i].words)
-      made[i & 7] = DepthHandOverMaterialiseLocked(*parts[i].dest);
+      made[i & 7] = DrawDepthIntoLocked(*parts[i].dest, t, parts[i].y, false) ? 9
+                                                                              : DepthHandOverMaterialiseLocked(*parts[i].dest);
   // fnxf_xiii (2026-11-08, shadows diagnostic): each part as found (fnxf_xiii_diag_log, 48 lines).
   static uint32_t parts_logged = 0;
   if (REXCVAR_GET(fnxf_xiii_diag_log) && parts_logged < 48)
@@ -1500,10 +1624,17 @@ void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
   plume::RenderCommandList *cmd = State().command_list;
   if (!cmd)
     return;
-  uint32_t copied = 0;
+  uint32_t copied = 0, direct = 0;
   for (uint32_t i = 0; i < count; ++i) {
     HostTexture &d = *parts[i].dest;
     HostTexture *source = &d;
+    // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): drawn in place, no texture between and no copy.
+    if (made[i & 7] == 9 || (parts[i].words && DrawDepthIntoLocked(d, t, parts[i].y, true))) {
+      t.drs_code = d.drs_code;
+      ++copied;
+      ++direct;
+      continue;
+    }
     if (parts[i].words) {
       EnsureDepthWordsLocked(d);
       source = d.words.get();
@@ -1529,6 +1660,8 @@ void CopyCompositeLocked(HostTexture &t, CompositePart *parts, uint32_t count) {
     t.drs_code = d.drs_code;  // fnxf_xiii (2026-11-07, dynamic resolution)
     ++copied;
   }
+  if (REXCVAR_GET(fnxf_xiii_diag_shadow_words_verify) && direct)
+    ShadowCheckLocked(t, parts, count, direct);
   t.composite_copied = key;
   t.resolve_signature = 0;
   ++g_texture_epoch;
@@ -1980,6 +2113,8 @@ void FlushTextureFillsLocked() {
   g_pending_fills.clear();
 }
 
+size_t TextureFillsWaitingLocked() { return g_pending_fills.size(); }
+
 HostTexture *FindHostTextureLocked(u32 texture_va) {
   auto it = g_textures.find(texture_va);
   return it != g_textures.end() ? it->second.get() : nullptr;
@@ -2361,6 +2496,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     slot.reset();
     why = kWhyScale;
   }
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): put together from depth resolves' words: made as a
+  // target, to draw them into it (once: made before its parts were known, it is made again). From their depth too.
+  const bool composite_depth =
+      composite_count && composite[0].dest->words && fnxf_xiii::renut_gpu::ShadowWordsDirectOn();
+  if (composite_depth && slot && !slot->gpu_written && !slot->composite_target) {
+    Retire(*slot);
+    slot.reset();
+    why = kWhyScale;
+  }
   if (!slot) {
     // fnxf_xiii (2026-10-18, the colour flashes): memory a resolve wrote, sampled as other data than the resolve's
     // (ResolvedAlias said no) and not as its depth words: this texture is made from guest memory, which only has what
@@ -2379,6 +2523,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
     slot = std::make_unique<HostTexture>();
     slot->guest_va = texture_va;
+    slot->composite_target = composite_depth;
     std::memcpy(slot->desc, desc, sizeof(desc));
     // fnxf_xiii (diagnostic, the blocky world and scrambled character textures): every kind of texture once, as
     // the fetch describes it, so a log shows which layouts the game uses.
@@ -2604,6 +2749,15 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
         t, SwizzleMapping(swizzle, t.view_swap_red_blue, t.host_format), fx);
     if (handed != UINT32_MAX)
       binding.slot = handed;
+  }
+  if (t.pair >= 0) {  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs)
+    const uint32_t whole = ShadowPairSlotLocked(t, SwizzleMapping(swizzle, t.view_swap_red_blue, t.host_format));
+    if (whole != UINT32_MAX) {
+      binding.slot = whole;
+    } else {
+      ShadowPairDrawLocked(t);
+      TransitionTextureLocked(&t, plume::RenderTextureLayout::SHADER_READ);
+    }
   }
   binding.stacked = t.stacked;
   binding.scale = t.scale;

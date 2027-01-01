@@ -23,6 +23,10 @@ compiler and flags (qemu-aarch64):
                           guest memory mark theirs too (the SDK's CRT hooks and file reads, fnxf_xiii_native_crt / _zlib /
                           _vmath, the memexport results); fnxf_xiii_renut_store_cards_verify=true hashes every copy the
                           cards prove and logs any that changed under clean cards ("[cards] ... marks none").
+  - direct_calls.py       (2026-12-28) 131,562 calls of sub_X, a weak alias of __imp__sub_X, call __imp__sub_X unless a
+                          hook replaces sub_X. Checked on the linked 1.0.2 ELF: the 76 functions a hook replaces are all
+                          among the 264 names the pass leaves alone, and the other 43,886 aliases have the address of
+                          their function. The stamp below holds the hooked names too, so a new hook runs the passes again.
 The other steps of tools/post_codegen.py are not run: they were written for an older layout of the generated code and
 none has been checked on this one.
 
@@ -42,12 +46,55 @@ import subprocess
 import sys
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
-PASSES = ['dead_lr_stores.py --restore',  # fnxf_xiii (2026-12-19, from mf2_nx): the other passes see the generator's return-address stores
+IMAGE = os.path.join(os.path.dirname(TOOLS), 'out', 'default_image.bin')  # build_switch.py has the code generator write it
+PASSES = ['stack_forward.py --restore', 'sp_args.py --restore',  # perf/exact-cpu (2026-12-31): written over stack_pointer.py's
+          'stack_pointer.py --restore',  # perf/exact-cpu (2026-12-30): the other passes see ctx.r1
+          'float_modes.py --restore',  # perf/exact-cpu (2026-12-30): the other passes see the generator's float mode switches
+          'task_prefetch.py --remove',  # perf/exact-cpu (2026-12-30): the other passes see the code without it
+          'vec_splats.py --restore',
+          'vec_locals.py --restore',  # the other passes see the registers where the generator put them
+          'dead_lr_stores.py --restore',  # fnxf_xiii (2026-12-19, from mf2_nx): the other passes see the generator's return-address stores
+          # perf/exact-cpu (2026-12-28): calls of functions nothing replaces go to the function itself, not to its weak
+          # alias: the same function at the same address, but one GCC may inline (dead_lr_stores.py reads them too)
+          'direct_calls.py --redo',
           'vec_byteswap.py', 'vperm_one_source.py', 'float_loads.py', 'vsel_neon.py', 'vec_neon_forms.py',
+          # perf/exact-cpu (2026-12-30): loads of the executable's read-only data as constants (-DREX_RO_CONSTANTS_OFF: loads)
+          'ro_loads.py --image ' + IMAGE,
           # fnxf_xiii (2026-12-19, from mf2_nx): return-address stores nothing reads left out (REX_LR_DEAD; after direct_calls and
           # the locals where they run)
           'dead_lr_stores.py',
-          'store_cards.py']
+          'store_cards.py',
+          # perf/exact-cpu (2026-12-29): the places a build with plain guest reads needs (FNXF_XIII_PLAIN_READS, OFF: the
+          # same code as before)
+          'plain_reads.py',
+          # perf/exact-cpu (2026-12-30): two calls around the lock of the physics in the function that moves a character
+          # (fnxf_xiii_shared_contact_queries, off: the code as generated)
+          'contact_queries.py',
+          # perf/exact-cpu (2026-12-29), the last, on the final text: v0-v31 and v64-v127 as locals, stored where the whole
+          # program may read them (-DREX_VEC_LOCALS_OFF: as before). tools/args_difftest with its masks.
+          'vec_locals.py --image ' + IMAGE,
+          # perf/exact-cpu (2026-12-30): vrefp / vrsqrtefp of four equal words, once (-DREX_VEC_SPLATS_OFF: the vector forms)
+          'vec_splats.py',
+          # perf/exact-cpu (2026-12-29): two calls into the interface animations' code (fnxf_xiii_native_ui_walk, off: the loop
+          # as generated)
+          'ui_walk.py',
+          # perf/exact-cpu (2026-12-30): two calls into the loops where the effect threads take the next effect
+          # (fnxf_xiii_native_effect_take, fnxf_xiii_effect_prefetch; off: the code as generated)
+          'effect_take.py',
+          # perf/exact-cpu (2026-12-30): what each job of the game reads, noted now and then (fnxf_xiii_task_prefetch, 0: never)
+          'task_prefetch.py',
+          # perf/exact-cpu (2026-12-30), the last, on the final text: the float mode switches the code needs, and the scalar
+          # statements that do without (-DREX_FLOAT_MODES_OFF: the generator's)
+          'float_modes.py',
+          # perf/exact-cpu (2026-12-30), after it: the game's stack pointer in a local, in the functions listed, kept after the calls
+          # proven to give it back (-DREX_STACK_POINTER_OFF: ctx.r1, the code as it was)
+          'stack_pointer.py',
+          # perf/exact-cpu (2026-12-31), after it (its proof): the stack pointer as an argument of the direct calls, ctx.r1
+          # written where somebody reads it (-DREX_SP_ARGS_OFF: ctx.r1)
+          'sp_args.py',
+          # perf/exact-cpu (2026-12-31): vectors built word by word on the game's stack taken from the registers
+          # (-DREX_STACK_FORWARD_OFF: read back from the stack)
+          'stack_forward.py']
 
 
 STAMP = 'post_codegen_switch.stamp'
@@ -70,9 +117,21 @@ def scripts_hash():
     h = hashlib.sha256()
     # fnxf_xiii (2026-12-19, from mf2_nx): a pass may carry arguments ('dead_lr_stores.py --restore'): its script's name
     for name in sorted(set(p.split()[0] for p in PASSES) | {os.path.basename(__file__)}):
-        with open(os.path.join(TOOLS, name), 'rb') as f:
-            h.update(name.encode() + b'\0' + f.read())
+        for name in (name, name.replace('.py', '_sites.txt')):  # the script, and the places it is given
+            if os.path.isfile(os.path.join(TOOLS, name)):
+                with open(os.path.join(TOOLS, name), 'rb') as f:
+                    h.update(name.encode() + b'\0' + f.read())
     return h.hexdigest()
+
+
+def has_fast_calls(gen):
+    """True for a tree generated with args_in_registers."""
+    for n in sorted(os.listdir(gen)):
+        if n.endswith('.cpp') and '_recomp' in n:
+            with open(os.path.join(gen, n), encoding='utf-8') as f:
+                if ' __fast_sub_' in f.read():
+                    return True
+    return False
 
 
 def main():
@@ -81,7 +140,10 @@ def main():
     ap.add_argument('--force', action='store_true', help='run the passes even when the stamp says nothing changed')
     a = ap.parse_args()
     stamp_path = os.path.join(a.gen, STAMP)
-    want = {'scripts': scripts_hash(), 'tree': tree_state(a.gen)}
+    sys.path.insert(0, TOOLS)
+    import direct_calls
+    hooks = hashlib.sha256('\n'.join(sorted(direct_calls.hooked())).encode()).hexdigest()
+    want = {'scripts': scripts_hash(), 'tree': tree_state(a.gen), 'hooks': hooks}
     if not a.force and os.path.isfile(stamp_path):
         try:
             with open(stamp_path, encoding='utf-8') as f:
@@ -94,8 +156,13 @@ def main():
     # A run that stops half way must not leave a stamp saying it finished.
     if os.path.isfile(stamp_path):
         os.remove(stamp_path)
-    for p in PASSES:
-        parts = p.split()  # fnxf_xiii (2026-12-19): the script, then its own arguments
+    # perf/exact-cpu (2026-12-29): with args_in_registers lr is a C++ value the compiler drops by itself, and
+    # dead_lr_stores.py does not see that a `sub_X` wrapper hands ctx.lr on: it left out return addresses the callee
+    # saves on its stack (tools/args_difftest: 3 275 of 44 495 functions). Not run on such a tree.
+    fast = has_fast_calls(a.gen)
+    passes = [p for p in PASSES if not (fast and p == 'dead_lr_stores.py')]
+    for p in passes:
+        parts = p.split(' ', 2)  # fnxf_xiii (2026-12-19): the script, then its own arguments (a path may hold spaces)
         r = subprocess.run([sys.executable, os.path.join(TOOLS, parts[0]), '--gen', a.gen] + parts[1:])
         if r.returncode != 0:
             sys.exit('post_codegen_switch: %s failed (%d)' % (p, r.returncode))
@@ -104,12 +171,12 @@ def main():
     pchs = [f for f in os.listdir(a.gen) if f.endswith('_pch.h')]
     pch = open(os.path.join(a.gen, pchs[0]), encoding='utf-8').read()
     for macro in ('REX_BSWAP128', 'REX_SHUFFLE_TABLE', 'REX_VPERM1', 'REX_LOAD_F32', 'REX_VSEL', 'REX_SLLV31',
-                  'REX_CVT_SCALED', 'REX_VUPKD3D_COLOR', 'REX_CARD', 'REX_LR_DEAD'):
+                  'REX_CVT_SCALED', 'REX_VUPKD3D_COLOR', 'REX_CARD', 'REX_PLAIN_BARRIER', 'REX_VL_DECL', 'REX_RO_F32', 'REX_FM_NEW', 'REX_SP_LOCAL') + (() if fast else ('REX_LR_DEAD',)):
         if '#define ' + macro not in pch and '#define ' + macro + '(' not in pch:
             sys.exit('post_codegen_switch: the pch has no %s after the passes' % macro)
     with open(stamp_path, 'w', encoding='utf-8') as f:
-        json.dump({'scripts': want['scripts'], 'tree': tree_state(a.gen)}, f)
-    print('post_codegen_switch: done (%s)' % ', '.join(PASSES))
+        json.dump({'scripts': want['scripts'], 'tree': tree_state(a.gen), 'hooks': hooks}, f)
+    print('post_codegen_switch: done (%s)' % ', '.join(passes))
 
 
 if __name__ == '__main__':

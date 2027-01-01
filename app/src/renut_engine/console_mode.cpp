@@ -29,6 +29,8 @@ void SetPages(const Page &handheld, const Page &docked, bool docked_now) {
   g_has.store(true, std::memory_order_release);
 }
 
+void SetInterval(bool docked, int interval) { std::atomic_ref<int>(g_pages[docked ? 1 : 0].interval).store(interval); }
+
 bool HasPages() { return g_has.load(std::memory_order_acquire); }
 
 Page PageOf(bool docked) { return g_pages[docked ? 1 : 0]; }

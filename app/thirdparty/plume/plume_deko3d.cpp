@@ -710,7 +710,7 @@ namespace plume {
 
     // ---- Deko3DTexture
 
-    Deko3DTexture::Deko3DTexture(Deko3DDevice *device, const RenderTextureDesc &desc) : device(device), desc(desc) {
+    Deko3DTexture::Deko3DTexture(Deko3DDevice *device, const RenderTextureDesc &desc, const Deko3DTexture *whole, uint32_t half) : device(device), desc(desc) {
         const bool depth = (desc.flags & RenderTextureFlag::DEPTH_TARGET) != 0;
         format = depth ? depthTargetFormat(desc.format) : toDkFormat(desc.format);
         if (format == DkImageFormat_None) {
@@ -764,8 +764,10 @@ namespace plume {
             flags |= DkImageFlags_UsageRender;
             // Colour targets compressed; depth too with Deko3DOptions::depthCompression (SwitchWakerHD's defaults left it
             // off as not verified).
-            if ((!depth || g_deko3dOptions.depthCompression) && (!multisampled || g_deko3dOptions.msCompression))
+            if ((!depth || g_deko3dOptions.depthCompression) && (!multisampled || (g_deko3dOptions.msCompression & (depth ? 2 : 1)))) {
                 flags |= DkImageFlags_HwCompression;
+                compressedMsDepth = multisampled && depth && (g_deko3dOptions.msCompression & 4);
+            }
         }
         if (desc.flags & (RenderTextureFlag::UNORDERED_ACCESS | RenderTextureFlag::STORAGE))
             flags |= DkImageFlags_UsageLoadStore;
@@ -779,6 +781,19 @@ namespace plume {
         dkImageLayoutInitialize(&layout, &m);
         const uint64_t size = dkImageLayoutGetSize(&layout);
         const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
+        if (whole) {
+            // perf/exact-cpu (2026-12-31): the rows of a block-linear image follow each other by blocks of 'rows a block': half
+            // the rows is half the bytes when both use the same block height and the half is a whole number of blocks.
+            ownsMemory = false;
+            if (!whole->valid || whole->format != format || whole->desc.width != desc.width ||
+                whole->desc.height != desc.height * 2 || desc.height % 128 || multisampled || layers != 1 ||
+                dkImageLayoutGetSize(&whole->layout) != size * 2 || size % alignment)
+                return;
+            alloc = whole->alloc;
+            dkImageInitialize(&image, &layout, alloc.block, uint32_t(alloc.offset + half * size));
+            valid = true;
+            return;
+        }
         if (size > 0xFFFFFFFFull || !device->imageAlloc(uint32_t(size), alignment, alloc)) {
             logf("texture %ux%ux%u format %d: no memory for %" PRIu64 " bytes", desc.width, desc.height, desc.depth,
                  int(desc.format), size);
@@ -814,6 +829,9 @@ namespace plume {
             if (f != DkImageFormat_None && f != format)
                 view->view.format = f;
         }
+        // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_words_view): an RGBA8 view of a D24S8 image reads its 32-bit words.
+        if (viewDesc.format == RenderFormat::R8G8B8A8_UNORM && format == DkImageFormat_Z24S8)
+            view->view.format = DkImageFormat_RGBA8_Unorm;
         // fnxf_xiii (2026-10-18): an S8_UINT view of a combined depth/stencil image samples its stencil (an unsigned
         // integer in the red channel), for Renut's depth resolve words.
         if (viewDesc.format == RenderFormat::S8_UINT && (format == DkImageFormat_ZF32_X24S8 || format == DkImageFormat_Z24S8))
@@ -1063,7 +1081,7 @@ namespace plume {
             return true;
         const volatile uint64_t *reports = static_cast<const volatile uint64_t *>(dkMemBlockGetCpuAddr(block));
         for (uint32_t i = 0; i < count; i++)
-            results[i] = dkTimestampToNs(reports[i * 2 + 1]);
+            results[i] = g_deko3dQueryCounter ? reports[i * 2] * 100 : dkTimestampToNs(reports[i * 2 + 1]);
         return true;
     }
 
@@ -2826,6 +2844,13 @@ namespace plume {
         if (!buffer->block)
             return nullptr;
         return buffer;
+    }
+
+    std::unique_ptr<RenderTexture> Deko3DCreateHalf(RenderDevice *device, RenderTexture *whole, const RenderTextureDesc &desc, uint32_t half) {
+        auto t = std::make_unique<Deko3DTexture>(static_cast<Deko3DDevice *>(device), desc, static_cast<Deko3DTexture *>(whole), half);
+        if (!t->valid)
+            return nullptr;
+        return t;
     }
 
     std::unique_ptr<RenderTexture> Deko3DDevice::createTexture(const RenderTextureDesc &desc) {

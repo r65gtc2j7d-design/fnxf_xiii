@@ -72,10 +72,13 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_shader_meta, true, "fnxf_xiii",
                     "shaders/fnxf_xiii_shader_meta.bin, and its GLSL is read from the store only for a variant that has to "
                     "be compiled or that no variant list knows; off: every shader's GLSL is read when it is made")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_ms_compression, false, "Game/Diagnostics",
-                    "deko3d renderer (2026-10-22): multisampled render targets with the GPU's hardware compression. "
-                    "Off by default: Renut reads their samples through a plain 2D view, which misreads compressed tiles "
-                    "(blocks of effects missing)")
+// perf/exact-cpu (2026-12-29): a number, not on or off: colour and depth apart, and the depth written out before a read.
+REXCVAR_DEFINE_INT32(fnxf_xiii_deko3d_ms_compression, 7, "Game/Diagnostics",
+                     "deko3d renderer (2026-10-22): multisampled render targets with the GPU's hardware compression: 0 none, "
+                     "or the sum of 1 colour, 2 depth, 4 the depth's samples written out by the GPU before a shader reads "
+                     "them. Renut reads the samples through a plain 2D view, which misreads compressed tiles (blocks of "
+                     "effects missing with 3)")
+    .range(0, 7)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(fnxf_xiii_deko3d_image_reserve_chunks, 6, "fnxf_xiii",
                      "deko3d renderer (2026-10-22): 64 MB image heap chunks made at start-up, while the heap is in one "
@@ -1067,7 +1070,7 @@ void InstallShaderCache() {
   // fnxf_xiii (2026-10-18, GPU bandwidth): depth compression and Zcull, which the device and its textures take.
   plume::Deko3DOptions options;
   options.depthCompression = Deko3DDepthCompressionOn();
-  options.msCompression = REXCVAR_GET(fnxf_xiii_deko3d_ms_compression);    // fnxf_xiii (2026-10-22)
+  options.msCompression = uint32_t(std::clamp(int(REXCVAR_GET(fnxf_xiii_deko3d_ms_compression)), 0, 7));    // fnxf_xiii (2026-10-22)
   options.imageReserveChunks = uint32_t(std::max(0, int(REXCVAR_GET(fnxf_xiii_deko3d_image_reserve_chunks))));
   options.bufferArenaMB = uint32_t(std::clamp(int(REXCVAR_GET(fnxf_xiii_deko3d_buffer_arena_mb)), 0, 2048));
   options.alphaToCoverageDither = REXCVAR_GET(fnxf_xiii_deko3d_a2c_dither);  // fnxf_xiii (2026-10-22)

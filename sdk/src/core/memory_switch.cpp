@@ -46,6 +46,9 @@
 
 #include "guest_memory_switch.h"
 
+// fnxf_xiii (2026-12-28): what ui/switch_code_blocks.cpp did, before there was a log.
+extern "C" const char* RexCodeBlocksStatus(void);
+
 namespace rex::memory {
 
 namespace {
@@ -265,6 +268,10 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
                  length);
     return kFileMappingHandleInvalid;
   }
+  // fnxf_xiii (2026-12-28, fnxf_xiii_window_blocks): "0x0 past" is a window the kernel can map with 2 MB blocks.
+  REXLOG_INFO("{}", RexCodeBlocksStatus());
+  REXLOG_INFO("[guest memory] window at 0x{:X}, 0x{:X} past a 2 MB boundary", reinterpret_cast<uintptr_t>(RexGmBase()),
+              reinterpret_cast<uintptr_t>(RexGmBase()) & 0x1FFFFF);
   return kSwitchMapping;
 }
 

@@ -173,6 +173,52 @@ inline constexpr const uint32_t (&kRsqrtBase)[32] = kRsqrtTables.base;
 inline constexpr const uint32_t (&kRsqrtSlope)[32] = kRsqrtTables.slope;
 inline constexpr const uint32_t (&kRsqrtRound)[32] = kRsqrtTables.round;
 
+// perf/exact-cpu (2026-12-30): the same tables with an entry in one word (vrsqrtefp: base, slope << 32, round << 48; vrefp:
+// base, slope << 32, those of sdk/src/core/ppc_estimates.cpp, Xenia's, read from a retail console), and one word of each
+// estimate in general registers. Checked on every input against the forms they replace (sdk/tests/vec_splats_test.cpp).
+struct PackedTables {
+  uint64_t rsqrte[32], re[32];
+};
+constexpr PackedTables MakePackedTables() {
+  constexpr uint32_t base[32] = {
+      0xFFF800, 0xF83800, 0xF0EA00, 0xEA0800, 0xE38800, 0xDD6200, 0xD79000, 0xD20800, 0xCCC800, 0xC7CA00, 0xC30800,
+      0xBE8000, 0xBA2C00, 0xB60800, 0xB21400, 0xAE4A00, 0xAAA800, 0xA72C00, 0xA3D600, 0xA09E00, 0x9D8800, 0x9A9000,
+      0x97AE00, 0x94F800, 0x924400, 0x8FBE00, 0x8D3800, 0x8ADE00, 0x888400, 0x865000, 0x841C00, 0x820C00};
+  constexpr uint32_t slope[32] = {993, 935, 881, 832, 787, 746, 708, 672, 639, 609, 581, 554, 530, 507, 485, 465,
+                                  446, 428, 411, 395, 380, 366, 347, 347, 323, 323, 301, 301, 282, 282, 264, 262};
+  PackedTables t{};
+  for (uint32_t i = 0; i < 32; ++i) {
+    t.rsqrte[i] = kRsqrtTables.base[i] | uint64_t(kRsqrtTables.slope[i]) << 32 | uint64_t(kRsqrtTables.round[i]) << 48;
+    t.re[i] = base[i] | uint64_t(slope[i]) << 32;
+  }
+  return t;
+}
+inline constexpr PackedTables kPacked = MakePackedTables();
+
+inline uint32_t rsqrte_word(uint32_t v) {
+  const uint32_t top = v >> 23;  // sign and exponent
+  if (top - 1 >= 254) [[unlikely]] {
+    if (!(top & 0xFF)) return (v & 0x80000000u) | 0x7F800000u;       // +-0 / denormal: +-INF
+    if ((top & 0xFF) == 0xFF && (v & 0x7FFFFF)) return v | 0x400000u;  // NaN: quieted
+    return top >> 8 ? 0x7FC00000u : 0u;                              // negative: NaN, +INF: 0
+  }
+  const uint64_t t = kPacked.rsqrte[(v >> 19) & 31];
+  const uint32_t key = (v >> 9) & 0x3FF;
+  const uint32_t man = uint32_t(t) - ((uint32_t(t >> 32) & 0xFFFF) * key >> 2) - (uint32_t(t >> 48 >> (key & 7)) & 1);
+  return ((380 - top) >> 1 << 23) | man;
+}
+
+inline uint32_t re_word(uint32_t v) {
+  const uint32_t exp = (v >> 23) & 0xFF, sign = v & 0x80000000u;
+  if (exp - 1 >= 252) [[unlikely]] {
+    if (!exp) return sign | 0x7F800000u;                             // +-0 / denormal: +-INF
+    return exp == 0xFF && (v & 0x7FFFFF) ? v | 0x400000u : sign;     // NaN: quieted, else a zero of its sign
+  }
+  const uint64_t t = kPacked.re[(v >> 18) & 31];
+  const uint32_t man = uint32_t(t) - uint32_t(t >> 32) * ((v >> 9) & 0x1FF);
+  return sign | (253 - exp) << 23 | (man & 0x7FFFFF);
+}
+
 // vexptefp / vlogefp: xenia-edge's minimax polynomials (a64_backend.cc est_consts): 2^f on [0, 1) and log2(1 + u) on
 // [0, 1], evaluated by Horner with fused multiply-adds as its POW2_V128 / LOG2_V128 emit them.
 inline constexpr float kExp2Poly[6] = {0.9999999266823865f,  0.6931530239113992f,   0.24015381838022493f,
@@ -223,7 +269,35 @@ inline uint32_t expte(uint32_t x) {
 }  // namespace vmx_est
 
 // vrefp: estimate of 1/x.
+#if defined(REX_VMX_FP_NEON) && !defined(REX_VEC_SPLATS_OFF)
+// The table entries of the four segments (0..31 in each lane): the low words in base, the high ones in rest.
+inline void vmx_est_lookup(const uint64_t (&table)[32], uint32x4_t seg, uint32x4_t& base, uint32x4_t& rest) {
+  const uint64_t s01 = vgetq_lane_u64(vreinterpretq_u64_u32(seg), 0), s23 = vgetq_lane_u64(vreinterpretq_u64_u32(seg), 1);
+  const uint32x4_t t01 = vreinterpretq_u32_u64(vcombine_u64(vld1_u64(&table[uint32_t(s01)]), vld1_u64(&table[s01 >> 32])));
+  const uint32x4_t t23 = vreinterpretq_u32_u64(vcombine_u64(vld1_u64(&table[uint32_t(s23)]), vld1_u64(&table[s23 >> 32])));
+  base = vuzp1q_u32(t01, t23);
+  rest = vuzp2q_u32(t01, t23);
+}
+#endif
+
 inline simde__m128 vmx_re_ps(simde__m128 x) {
+#if defined(REX_VMX_FP_NEON) && !defined(REX_VEC_SPLATS_OFF)
+  // perf/exact-cpu (2026-12-30): vmx_est::re_word in each lane.
+  uint32x4_t v, base, slope;
+  std::memcpy(&v, &x, 16);
+  const uint32x4_t exp = vandq_u32(vshrq_n_u32(v, 23), vdupq_n_u32(0xFF));
+  vmx_est_lookup(vmx_est::kPacked.re, vandq_u32(vshrq_n_u32(v, 18), vdupq_n_u32(31)), base, slope);
+  const uint32x4_t man = vmlsq_u32(base, slope, vandq_u32(vshrq_n_u32(v, 9), vdupq_n_u32(0x1FF)));
+  uint32x4_t r = vbslq_u32(vdupq_n_u32(0x7FFFFF), man, vshlq_n_u32(vsubq_u32(vdupq_n_u32(253), exp), 23));
+  r = vandq_u32(r, vcgtq_u32(vdupq_n_u32(253), exp));                        // a result below 2^-126, 1/INF: 0
+  r = vbslq_u32(vceqzq_u32(exp), vdupq_n_u32(0x7F800000u), r);               // +-0 / denormal: INF
+  r = vbslq_u32(vdupq_n_u32(0x80000000u), v, r);                             // the sign
+  const uint32x4_t nan = vcgtq_u32(vshlq_n_u32(v, 1), vdupq_n_u32(0xFF000000u));
+  r = vbslq_u32(nan, vorrq_u32(v, vdupq_n_u32(0x400000)), r);
+  simde__m128 out;
+  std::memcpy(&out, &r, 16);
+  return out;
+#else
   // fnxf_xiii (2026-11-01): the 360's own estimate, bit for bit (rex/ppc/estimates.h: Xenia's tables, read from a
   // retail console), on every host.
   uint32_t l[4];
@@ -232,6 +306,7 @@ inline simde__m128 vmx_re_ps(simde__m128 x) {
   simde__m128 out;
   std::memcpy(&out, l, 16);
   return out;
+#endif
 }
 
 // vrsqrtefp: estimate of 1/sqrt(x).
@@ -243,6 +318,11 @@ inline simde__m128 vmx_rsqrte_ps(simde__m128 x) {
   const uint32x4_t exp = vandq_u32(vshrq_n_u32(v, 23), vdupq_n_u32(0xFF));
   const uint32x4_t man = vandq_u32(v, vdupq_n_u32(0x7FFFFF));
   // Segment: exponent parity (an odd biased exponent is an even power of 2) and the top 4 mantissa bits.
+#if !defined(REX_VEC_SPLATS_OFF)
+  uint32x4_t base, rest;  // perf/exact-cpu (2026-12-30): one load a lane
+  vmx_est_lookup(vmx_est::kPacked.rsqrte, vandq_u32(vshrq_n_u32(v, 19), vdupq_n_u32(31)), base, rest);
+  const uint32x4_t slope = vandq_u32(rest, vdupq_n_u32(0xFFFF)), round = vshrq_n_u32(rest, 16);
+#else
   const uint32x4_t seg = vorrq_u32(vshlq_n_u32(vandq_u32(exp, vdupq_n_u32(1)), 4), vshrq_n_u32(man, 19));
   uint32x4_t base = vdupq_n_u32(0), slope = vdupq_n_u32(0), round = vdupq_n_u32(0);
 #define REX_VMX_RSQRT_LANE(i)                                                                   \
@@ -251,6 +331,7 @@ inline simde__m128 vmx_rsqrte_ps(simde__m128 x) {
   round = vld1q_lane_u32(&vmx_est::kRsqrtRound[vgetq_lane_u32(seg, i)], round, i);
   REX_VMX_RSQRT_LANE(0) REX_VMX_RSQRT_LANE(1) REX_VMX_RSQRT_LANE(2) REX_VMX_RSQRT_LANE(3)
 #undef REX_VMX_RSQRT_LANE
+#endif
   const uint32x4_t key = vandq_u32(vshrq_n_u32(man, 9), vdupq_n_u32(0x3FF));
   const uint32x4_t extra = vandq_u32(
       vshlq_u32(round, vnegq_s32(vreinterpretq_s32_u32(vandq_u32(key, vdupq_n_u32(7))))), vdupq_n_u32(1));
@@ -266,10 +347,41 @@ inline simde__m128 vmx_rsqrte_ps(simde__m128 x) {
   simde__m128 out;
   std::memcpy(&out, &r, 16);
   return out;
+#elif defined(REX_VMX_EST_TABLES)  // tools/args_difftest: the console's estimate, whatever the float mode
+  uint32_t l[4];
+  std::memcpy(l, &x, 16);
+  for (uint32_t& e : l) e = vmx_est::rsqrte_word(e);
+  simde__m128 out;
+  std::memcpy(&out, l, 16);
+  return out;
 #else
   return simde_mm_div_ps(simde_mm_set1_ps(1), simde_mm_sqrt_ps(x));
 #endif
 }
+
+// perf/exact-cpu (2026-12-30): the two estimates of a vector whose four words are equal (tools/vec_splats.py proves it): the
+// first word's, copied. -DREX_VEC_SPLATS_OFF: the vector forms. -DREX_VEC_SPLATS_CHECK: those, and the words are compared.
+#if defined(REX_VEC_SPLATS_CHECK)
+inline void RexSplatMismatch(const char* op);  // tools/args_difftest/dt.h
+inline simde__m128 vmx_splat_check(simde__m128 x, const char* op) {
+  uint32_t l[4];
+  std::memcpy(l, &x, 16);
+  if (l[0] != l[1] || l[0] != l[2] || l[0] != l[3]) RexSplatMismatch(op);
+  return x;
+}
+inline simde__m128 vmx_re_splat_ps(simde__m128 x) { return vmx_re_ps(vmx_splat_check(x, "vrefp")); }
+inline simde__m128 vmx_rsqrte_splat_ps(simde__m128 x) { return vmx_rsqrte_ps(vmx_splat_check(x, "vrsqrtefp")); }
+#elif defined(REX_VMX_FP_NEON) && !defined(REX_VEC_SPLATS_OFF)
+inline simde__m128 vmx_re_splat_ps(simde__m128 x) {
+  return vmx_from_neon(vdupq_n_u32(vmx_est::re_word(vgetq_lane_u32(vreinterpretq_u32_f32(vmx_to_neon(x)), 0))));
+}
+inline simde__m128 vmx_rsqrte_splat_ps(simde__m128 x) {
+  return vmx_from_neon(vdupq_n_u32(vmx_est::rsqrte_word(vgetq_lane_u32(vreinterpretq_u32_f32(vmx_to_neon(x)), 0))));
+}
+#else
+inline simde__m128 vmx_re_splat_ps(simde__m128 x) { return vmx_re_ps(x); }
+inline simde__m128 vmx_rsqrte_splat_ps(simde__m128 x) { return vmx_rsqrte_ps(x); }
+#endif
 
 // vexptefp: estimate of 2^x.
 inline simde__m128 vmx_expte_ps(simde__m128 x) {

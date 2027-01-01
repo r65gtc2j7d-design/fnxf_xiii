@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <vector>
 
+#include <rex/ab_trial.h>
 #include <plume_render_interface.h>
 
 #include <fmt/format.h>
@@ -75,6 +76,7 @@ std::atomic<uint64_t> g_fnxf_xiii_draws{0}, g_fnxf_xiii_draws_dropped{0};
 #endif
 #include "renut_engine/gpu/fnxf_xiii_renut_record.h"  // fnxf_xiii (package 28b)
 #include "renut_engine/gpu/render/fsr1.h"  // fnxf_xiii (2026-10-25)
+#include "renut_engine/gpu/render/fgen.h"
 #include "renut_engine/gpu/render/fsr3.h"  // fnxf_xiii (2026-11-06)
 #include "renut_engine/frame_interval.h"  // fnxf_xiii (2026-11-08): MoviePlaying
 #include <rex/cvar.h>
@@ -104,6 +106,8 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_camera_steps, false, "Game/Diagnostics",
                     "world-view-projection changed, 60 frames a [camera steps] line")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DECLARE(bool, fnxf_xiii_frame_generation_still);  // render/fgen.cpp
+REXCVAR_DECLARE(int32_t, fnxf_xiii_diag_frame_generation);
 REXCVAR_DEFINE_INT32(fnxf_xiii_motion_vectors, 0, "Game/Enhancements",
                      "fnxf_xiii (2026-11-06, for FSR 3): the scene's motion vectors, per object (each draw's vertex shader "
                      "runs again with the same draw's constants of the previous frame). 0 off; 1 on; 2 on, and the "
@@ -216,6 +220,15 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_early_fsr_stats, false, "Game/Renut",
                     "Diagnostic (2026-11-09): once a second, frames with the scene and those without FSR 3.1 before "
                     "the post-processing ([early] lines)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, fnxf_xiii_deko3d_shadow_pairs);
+REXCVAR_DECLARE(int32_t, fnxf_xiii_deko3d_shadow_words_view);
+REXCVAR_DECLARE(bool, fnxf_xiii_lanczos_table);
+REXCVAR_DECLARE(bool, fnxf_xiii_diag_shadow_words_verify);
+REXCVAR_DECLARE(bool, fnxf_xiii_deko3d_shadow_gather);
+REXCVAR_DECLARE(bool, fnxf_xiii_deko3d_depth_restore_skip);
+REXCVAR_DECLARE(bool, fnxf_xiii_deko3d_depth_later);
+static int g_lanczos_table = 0;  // MakeLanczosTableLocked: 0 not asked for, 1 asked for, 2 there, 3 cannot be made
+static uint32_t g_lanczos_table_slot = UINT32_MAX;
 REXCVAR_DECLARE(bool, fnxf_xiii_diag_log);
 REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-24): sdk/src/system/xobject.cpp
 REXCVAR_DEFINE_INT32(fnxf_xiii_diag_ms_sample_mode, 0, "Game/Diagnostics",
@@ -1643,11 +1656,25 @@ void EdramCarryLocked(const Targets &t);
 void EdramNoteDrawnLocked(HostSurface *c);
 void EdramNoteClearLocked(HostSurface *c);
 
+struct FloatConstants;
+constexpr uint64_t kDepthRestorePs = 0xEC4C50672C27D4E7ull;
+int g_restore_check_state = 0;  // fnxf_xiii_diag_shadow_words_verify
+void DepthRestoreCheckLocked();
+constexpr u32 kDeviceOffsetSampleMask = 0x2A00;  // as MakeKey reads it
+bool DepthRestoreNothingLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const Targets &t,
+                               const VertexDeclarationRecord *declaration, const u32 *shader_strides,
+                               const FloatConstants &vs_constants);
 // fnxf_xiii (2026-10-19, fnxf_xiii_deko3d_depth_handover; "Depth hand-over" below): the targets of the draw whose textures
 // FillTextures binds (a destination is not sampled from the image of a target of its own draw), and what is done
 // before a depth target is bound again.
 const Targets *g_handover_targets = nullptr;
 void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags);
+// perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_later): the bind is that of a draw that writes neither depth nor stencil.
+bool g_bind_keeps_depth = false;
+bool DepthLaterOn() {
+  static const bool on = IsDeko3D() && REXCVAR_GET(fnxf_xiii_deko3d_depth_later);
+  return on && !RexAbFlipped(kRexAbDepthLater);
+}
 // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover; "Colour hand-over" below).
 std::unordered_set<const HostSurface *> g_colour_tracked;  // colour targets whose content a destination holds
 bool g_colour_ho_draw_checked = false;  // BindTargets for a draw or clear whose colour targets were seen to before
@@ -1820,6 +1847,16 @@ struct MotionTargetState {
   uint64_t frame = 0, cleared_frame = ~uint64_t(0);
   HostSurface *scene = nullptr;        // the colour target it went with in its last frame
   HostSurface *scene_depth = nullptr;  // and the depth target (FSR 3's depth input)
+  // perf/exact-cpu (2026-12-31): Fsr3SceneInputs::depth_copy_slot, its frame and what the depth was then.
+  uint32_t depth_copy_slot = UINT32_MAX;
+  uint64_t depth_copy_frame = ~uint64_t(0), depth_copy_draws = 0;
+  uint64_t motion_draws = 0;  // the draws that wrote their motion
+  struct DepthCopy {
+    uint32_t slot = UINT32_MAX;
+    uint64_t frame = ~uint64_t(0), area = 0;
+  };
+  DepthCopy depth_copies[4];  // the destinations being resolved into this frame, and how much of the target each has
+  uint32_t next_depth_copy = 0;
   // fnxf_xiii (FSR 3 at the game's own resolution, DrawStateLocked): a draw to another target since the frame's last
   // scene draw (the post-processing has begun), and the frame FSR last ran in place.
   bool post_started = false;
@@ -1828,6 +1865,8 @@ struct MotionTargetState {
   bool failed = false;
 };
 MotionTargetState g_motion_target;
+// perf/exact-cpu (2026-12-31): the draw being made stands still: its motion is written as zero without its shaders' motion part.
+bool g_motion_zero = false;
 
 // fnxf_xiii (2026-11-08, FSR 3.1 before the post-processing): FSR 3.1 before the post-processing of a 1280x720 scene. The game
 // resolves its scene's colour target (twice a frame: for the per-tile restores after the opaque pass, and when the scene
@@ -1960,13 +1999,14 @@ bool BindMotionTargetsLocked(const Targets &t) {
     m.scene = t.colors[0];
     m.scene_depth = t.depth;
     m.post_started = false;
-    cmd->clearColor(1, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+    // (fnxf_xiii_diag_frame_generation 4: what no draw writes jumps aside.)
+    cmd->clearColor(1, plume::RenderColor(REXCVAR_GET(fnxf_xiii_diag_frame_generation) == 4 ? 0.25f : 0.0f, 0.0f, 0.0f, 0.0f));
   }
   return true;
 }
 
 bool BindTargets(const Targets &t) {
-  if (t.depth && t.depth->handed)
+  if (t.depth && t.depth->handed && !(g_bind_keeps_depth && t.depth->samples != plume::RenderSampleCount::COUNT_1))
     DepthHandOverBeforeBindLocked(t.depth, nullptr, 0);  // fnxf_xiii (2026-10-19, fnxf_xiii_deko3d_depth_handover)
   // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover): a bind that is not a draw's or a clear's own (those see to it before): a
   // colour target whose content a resolve destination holds gets its resolve drawn first.
@@ -1979,7 +2019,8 @@ bool BindTargets(const Targets &t) {
   // fnxf_xiii (2026-11-06, fnxf_xiii_motion_vectors): a draw that writes motion binds the motion target too and writes
   // its red and green; every other draw writes none of a target past its own.
   if (g_motion_target.wanted && BindMotionTargetsLocked(t)) {
-    plume::Deko3DSetExtraWriteMask(State().command_list, 0x3u << 4);
+    plume::Deko3DSetExtraWriteMask(State().command_list, g_motion_zero && RexAbFlipped(kRexAbMotionNoZero) ? 0u : 0x3u << 4,
+                                   g_motion_zero);
     return true;
   }
   if (IsDeko3D())
@@ -6910,6 +6951,50 @@ void FlushVertexFillsLocked() {
   ++g_fetch_copy_generation;
 }
 
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks): see draw.h.
+namespace {
+struct EarlyRead {
+  const u8 *guest;
+  size_t bytes;
+  uint64_t hash;
+};
+std::vector<EarlyRead> g_early_reads;  // since the game's last kick
+std::atomic<uint64_t> g_early_counts[4]{};  // SoftKickCounts' fields
+void CountEarly(int what, uint64_t n) { g_early_counts[what].fetch_add(n, std::memory_order_relaxed); }
+}  // namespace
+
+size_t VertexFillsWaitingLocked() { return g_stream_fills.size() + g_copy_fills.size(); }
+
+void ReadFillsEarlyLocked() {
+  auto note = [](const u8 *guest, size_t bytes) {
+    g_early_reads.push_back({guest, bytes, fnxf_xiii::renut_gpu::ContentHash64(guest, bytes)});
+    CountEarly(0, 1);
+    CountEarly(1, bytes);
+  };
+  for (const PendingStreamFill &f : g_stream_fills)
+    note(f.guest, size_t(f.count) * f.stride + (f.stride ? 0 : 16));
+  for (const PendingCopy &c : g_copy_fills)
+    note(c.src, c.size);
+  FlushVertexFillsLocked();
+}
+
+void CheckEarlyReadsLocked() {
+  for (const EarlyRead &r : g_early_reads) {
+    if (fnxf_xiii::renut_gpu::ContentHash64(r.guest, r.bytes) == r.hash)
+      continue;
+    CountEarly(2, 1);
+    CountEarly(3, r.bytes);
+  }
+  g_early_reads.clear();
+}
+
+SoftKickCounts TakeEarlyReadCounts() {
+  uint64_t n[4];
+  for (int i = 0; i < 4; ++i)
+    n[i] = g_early_counts[i].exchange(0, std::memory_order_relaxed);
+  return {n[0], n[1], n[2], n[3]};
+}
+
 void SetTilesLocked(const ClearRect *rects, u32 count) {
   g_tiles.assign(rects, rects + (rects ? count : 0));
 }
@@ -6952,6 +7037,26 @@ bool DrawsWithoutPixelShader(const GuestDevice &device, const Targets &t, const 
 // seconds after the first draw, every draw of the next two frames: its shaders, counts, target and state, in order.
 extern bool g_output_phase;  // graphics_options.cpp
 bool g_load_log_active = false;  // fnxf_xiii (2026-11-08): fnxf_xiii_diag_load_draw_log's window (surfaces.cpp logs builds)
+// perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_gather; nx_shaders/shadow_gather.h): the nine reads are nine texels
+// when the map is read with a point filter, at one level, at its own size.
+bool ShadowGatherDrawLocked(const GuestDevice &device, u32 slot, const FetchFilterOverrides *filters) {
+  static const bool on = REXCVAR_GET(fnxf_xiii_deko3d_shadow_gather);
+  if (!on || RexAbFlipped(kRexAbShadowGather) || DrsOn() || g_mag_linear)
+    return false;
+  TextureFetch fetch = DeviceTextureFetch(device.dev(), slot);
+  if (!fetch.IsTexture() || fetch.Dimension() != TextureDimension::Tex2D || fetch.Stacked())
+    return false;
+  if (filters)
+    fetch.dword[3] = filters->Apply(slot, fetch.dword[3]);
+  const bool ok = fetch.MagFilter() == TextureFilter::Point && fetch.MinFilter() == TextureFilter::Point &&
+                  fetch.MinMipLevel() == 0 && fetch.MaxMipLevel() == 0;
+  static uint64_t counts[2];
+  if (const uint64_t n = ++counts[ok ? 1 : 0]; n == 1 || n % 100000 == 0)
+    RGPU_INFO("[shadow gather] draws: {} with four gathers, {} as before (words {:08X} {:08X})", counts[1], counts[0],
+              u32(fetch.dword[3]), u32(fetch.dword[4]));
+  return ok;
+}
+
 void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord *vs, const ShaderRecord *ps,
              const Targets &targets, const PipelineKey &key, const SharedConstants &sc, u32 export_count,
              const GuestDevice &device) {
@@ -7747,7 +7852,7 @@ bool PictureCopy(const GuestDevice &device, const ShaderRecord *ps) {
   return !scene || device.U32(d3d::kDeviceOffsetRenderTargets) == scene->guest_va;
 }
 int32_t UpscaleFilter() {
-  static const int32_t filter = REXCVAR_GET(fnxf_xiii_renut_upscale_filter);
+  const int32_t filter = REXCVAR_GET(fnxf_xiii_renut_upscale_filter);  // perf/exact-cpu (2026-12-31): the menu in play changes it
   // fnxf_xiii (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
   if (filter == 3 && fnxf_xiii::frame_interval::MoviePlaying())
     return 1;
@@ -8274,28 +8379,119 @@ void RenderWorkReportLocked(uint64_t frame, double busy_ms) {
 // writes them; 4 KB a draw, ~150 draws a frame. A draw with no match last frame gets its own constants (no motion).
 struct MotionBlock {
   u8 bytes[kFloatConstantsUboBytes];
+  bool camera;  // its World * View * Projection is made with the frame's camera (MotionCamera)
 };
+
+// perf/exact-cpu (2026-12-31, frame generation): key -> number, emptied at once (a stamp a slot). The keys are hashes.
+struct MotionTable {
+  struct Slot {
+    uint64_t key = 0;
+    uint32_t value = 0, stamp = 0;
+  };
+  std::vector<Slot> slots = std::vector<Slot>(512);
+  uint32_t stamp = 1, used = 0;
+  void Clear() {
+    used = 0;
+    if (++stamp == 0) {
+      slots.assign(slots.size(), Slot());
+      stamp = 1;
+    }
+  }
+  const uint32_t *Find(uint64_t key) const {
+    const size_t mask = slots.size() - 1;
+    for (size_t i = size_t(key) & mask; slots[i].stamp == stamp; i = (i + 1) & mask)
+      if (slots[i].key == key)
+        return &slots[i].value;
+    return nullptr;
+  }
+  // The number of 'key': 'first' when it was not there.
+  uint32_t &At(uint64_t key, uint32_t first) {
+    if ((used + 1) * 2 > slots.size()) {
+      std::vector<Slot> old(slots.size() * 2);
+      old.swap(slots);
+      used = 0;
+      for (const Slot &s : old)
+        if (s.stamp == stamp)
+          At(s.key, s.value);
+    }
+    const size_t mask = slots.size() - 1;
+    size_t i = size_t(key) & mask;
+    for (; slots[i].stamp == stamp; i = (i + 1) & mask)
+      if (slots[i].key == key)
+        return slots[i].value;
+    ++used;
+    slots[i] = {key, first, stamp};
+    return slots[i].value;
+  }
+};
+
+// The game's camera as its scene draws have it: c16-c18 (camera to world, the rows x, y, z, the position last) and
+// c165-c168 (the projection).
+struct MotionCamera {
+  bool set = false;
+  float to_world[3][4] = {};
+  float projection[4][4] = {};
+  double view_projection[4][4] = {};  // a world position (a row) to clip space
+};
+
+// A vertex shader's position depends on c8-c11, the bones when boolean 0 is set, and these registers only.
+struct PositionRegisters {
+  uint64_t hash;
+  uint64_t used[4];
+};
+constexpr PositionRegisters kPositionRegisters[] = {
+#include "renut_engine/gpu/render/position_registers.inc"
+};
+const PositionRegisters *PositionRegistersOf(uint64_t hash) {
+  const auto *end = std::end(kPositionRegisters);
+  const auto *at = std::lower_bound(std::begin(kPositionRegisters), end, hash,
+                                    [](const PositionRegisters &p, uint64_t h) { return p.hash < h; });
+  return at != end && at->hash == hash ? at : nullptr;
+}
+
 struct MotionFrame {
   std::vector<MotionBlock> blocks;
-  std::unordered_map<uint64_t, uint32_t> index;  // draw key (with its rank) -> block
-  std::unordered_map<uint64_t, uint32_t> ranks;  // draw key without the rank -> draws seen with it
+  uint32_t count = 0;  // of 'blocks', this frame's
+  MotionCamera camera;
+  MotionTable index;  // draw key (with its rank) -> block
+  MotionTable ranks;  // draw key without the rank -> draws seen with it
   // fnxf_xiii (2026-11-08, the cutscenes): the same without the buffer addresses (shaders, count, where it starts in its
   // buffers, rank): a real-time cutscene's characters are drawn from vertex / index buffers that alternate from frame to
   // frame, so no draw of theirs matched the last frame's by the full key: more than half of the scene unmatched, a
   // "cut", FSR's history reset nearly every frame (ghosting and wrong colours), and no motion for them.
-  std::unordered_map<uint64_t, uint32_t> loose_index;
-  std::unordered_map<uint64_t, uint32_t> loose_ranks;
+  MotionTable loose_index;
+  MotionTable loose_ranks;
+  // perf/exact-cpu (2026-12-31, frame generation): the full key without its rank, and the draw's World matrix (c0-c3) -> block.
+  MotionTable world_index;
+  MotionTable twice;  // the meshes (their buffers) drawn with the motion part of their shaders
   void Clear() {
-    blocks.clear();
-    index.clear();
-    ranks.clear();
-    loose_index.clear();
-    loose_ranks.clear();
+    world_index.Clear();
+    count = 0;
+    camera.set = false;
+    index.Clear();
+    ranks.Clear();
+    loose_index.Clear();
+    loose_ranks.Clear();
+    twice.Clear();
   }
 };
 struct MotionState {
   MotionFrame frames[2];
   uint32_t cur = 0;
+  // perf/exact-cpu (2026-12-31, frame generation): registers 8-11 of the frame's first draws with the last frame's, now and then.
+  static constexpr uint32_t kCameraDraws = 24;
+  float camera_now[kCameraDraws][16], camera_before[kCameraDraws][16];
+  uint32_t camera_draws = 0;
+  uint32_t camera_found = 0, camera_not = 0;  // the log's
+  double turn = 0.0, turn_sum = 0.0, turn_uneven = 0.0;  // the camera's step across the screen (output pixels), its changes
+  uint32_t turns = 0;
+  uint32_t still = 0, plain = 0, whole = 0;   // draws without the motion part: still ones, those that write no motion; with it
+  uint32_t moves[6] = {};  // why the others have it: drawn with it already, another camera, World, a bone, a register, the shader unknown
+  // The bones' registers (c21-c164): the scene draw of this frame that last changed each, and the last to change any.
+  static constexpr uint32_t kBoneFirst = 21, kBones = 144;
+  uint32_t bone_draw[kBones] = {};
+  uint32_t bones_draw = 0;
+  uint32_t copies_other = 0, copies_new = 0;  // copies of a mesh given another last place than their rank's, or none
   uint64_t matched = 0, unmatched = 0;  // this frame's scene draws
   // fnxf_xiii (FSR 3): the projection of the frame's first scene draw (c165.x, c166.y, c167.z, c168.z).
   float proj[4] = {};
@@ -8316,27 +8512,47 @@ struct MotionState {
 };
 MotionState g_motion;
 
+std::atomic<int32_t> g_motion_mode{INT32_MIN};
+
 int32_t MotionMode() {
   // FSR 3 (render/fsr3.cpp) needs them: on with it.
+  // perf/exact-cpu (2026-12-31): set at each frame's start (MotionFrameStartLocked): the menu in play turns the frame generation on.
   // fnxf_xiii (2026-12-19, from mf2_nx, gameplay CPU): kept in an atomic read without a barrier (the guarded static's load-acquire ran
   // at every call: several a draw on Renut's render thread); INT32_MIN until the first call (the cvars are init-only).
-  static std::atomic<int32_t> cached{INT32_MIN};
-  int32_t mode = cached.load(std::memory_order_relaxed);
+  int32_t mode = g_motion_mode.load(std::memory_order_relaxed);
   if (mode == INT32_MIN) [[unlikely]] {
-    mode = IsDeko3D() ? std::max(REXCVAR_GET(fnxf_xiii_motion_vectors), Fsr3On() ? 1 : 0) : 0;
-    cached.store(mode, std::memory_order_relaxed);
+    mode = IsDeko3D() ? std::max(REXCVAR_GET(fnxf_xiii_motion_vectors), Fsr3On() || fgen::InRun() ? 1 : 0) : 0;
+    g_motion_mode.store(mode, std::memory_order_relaxed);
   }
   return mode;
 }
 
 void MotionFrameStartLocked() {
+  const int32_t was = g_motion_mode.exchange(INT32_MIN, std::memory_order_relaxed);
   if (!MotionMode())
     return;
   MotionState &m = g_motion;
+  if (was <= 0) {  // on from this frame: what was kept is old
+    m.frames[0].Clear();
+    m.frames[1].Clear();
+  }
+  m.camera_draws = 0;
   const auto now = std::chrono::steady_clock::now();
   if (now - m.last_report >= std::chrono::seconds(10)) {
     if (m.last_report != std::chrono::steady_clock::time_point{})
-      RGPU_INFO("[motion] last frame: {} scene draws with last frame's constants, {} without", m.matched, m.unmatched);
+      RGPU_INFO("[motion] last frame: {} scene draws with last frame's constants, {} without; the camera's motion found in {} "
+                "frames, not in {}; copies of a mesh: {} with another last place than their rank's, {} new; the camera's "
+                "steps: {} of {:.1f} pixels, {:.1f} apart from the one before; draws since the last line: {} still, {} that write no "
+                "motion, {} with the motion part (drawn with it already {}, another camera {}, World {}, a bone {}, a register {}, "
+                "shader {})",
+                m.matched, m.unmatched, m.camera_found, m.camera_not, m.copies_other, m.copies_new, m.turns,
+                m.turns ? m.turn_sum / m.turns : 0.0, m.turns ? m.turn_uneven / m.turns : 0.0, m.still, m.plain, m.whole,
+                m.moves[0], m.moves[1], m.moves[2], m.moves[3], m.moves[4], m.moves[5]);
+    m.still = m.plain = m.whole = 0;
+    std::fill(std::begin(m.moves), std::end(m.moves), 0u);
+    m.turn_sum = m.turn_uneven = 0.0;
+    m.turns = 0;
+    m.camera_found = m.camera_not = m.copies_other = m.copies_new = 0;
     m.last_report = now;
   }
   m.cur ^= 1;
@@ -8365,6 +8581,83 @@ void MotionFrameStartLocked() {
   }
 }
 
+// The bones' registers as this frame's scene draw 'at' has them, against the draw before it.
+void MotionBonesNote(MotionState &m, const MotionFrame &f, uint32_t at) {
+  constexpr uint32_t kFirst = MotionState::kBoneFirst, kCount = MotionState::kBones;
+  if (!at) {
+    std::fill(std::begin(m.bone_draw), std::end(m.bone_draw), 0u);
+    m.bones_draw = 0;
+    return;
+  }
+  const u8 *now = f.blocks[at].bytes + kFirst * 16, *then = f.blocks[at - 1].bytes + kFirst * 16;
+  if (std::memcmp(now, then, kCount * 16) == 0)
+    return;
+  m.bones_draw = at;
+  for (uint32_t r = 0; r < kCount; ++r)
+    if (std::memcmp(now + r * 16, then + r * 16, 16) != 0)
+      m.bone_draw[r] = at;
+}
+
+// The game's scenery is skinned too: a bone or a few that never move, and past them what the character drawn before left.
+// A register that differs from the last frame's is this draw's own when the draws that last changed the bones wrote it.
+bool MotionBonesStill(const MotionState &m, const u8 *now, const u8 *before) {
+  constexpr uint32_t kFirst = MotionState::kBoneFirst, kCount = MotionState::kBones;
+  for (uint32_t r = 0; r < kCount; ++r)
+    if (m.bone_draw[r] == m.bones_draw && std::memcmp(now + (kFirst + r) * 16, before + (kFirst + r) * 16, 16) != 0)
+      return false;
+  return true;
+}
+
+bool MotionStillOn() {
+  return REXCVAR_GET(fnxf_xiii_frame_generation_still) && fgen::InRun() && fgen::Steady() && !Fsr3On() &&
+         !REXCVAR_GET(fnxf_xiii_motion_vectors) && !RexAbFlipped(kRexAbMotionStill);
+}
+
+void MotionCameraSet(MotionCamera &c, const u8 *registers) {
+  std::memcpy(c.to_world, registers + 16 * 16, sizeof(c.to_world));
+  std::memcpy(c.projection, registers + 165 * 16, sizeof(c.projection));
+  double view[4][4];  // world to camera: the inverse of a rotation and a position
+  for (int i = 0; i < 3; ++i) {
+    for (int k = 0; k < 3; ++k)
+      view[i][k] = c.to_world[i][k];
+    view[i][3] = 0.0;
+  }
+  for (int k = 0; k < 3; ++k)
+    view[3][k] = -(double(c.to_world[0][3]) * view[0][k] + double(c.to_world[1][3]) * view[1][k] +
+                   double(c.to_world[2][3]) * view[2][k]);
+  view[3][3] = 1.0;
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k) {
+      double v = 0.0;
+      for (int j = 0; j < 4; ++j)
+        v += view[i][j] * c.projection[j][k];
+      c.view_projection[i][k] = v;
+    }
+}
+
+// The draw's c8-c11 are its World (c0-c3) seen by 'c'.
+bool MotionCameraIs(const MotionCamera &c, const u8 *registers) {
+  float world[4][4], seen[4][4];
+  std::memcpy(world, registers, sizeof(world));
+  std::memcpy(seen, registers + 8 * 16, sizeof(seen));
+  bool same = true;
+  for (int i = 0; i < 4; ++i) {
+    double most = 0.0, apart = 0.0;
+    for (int k = 0; k < 4; ++k) {
+      double v = 0.0, size = 0.0;
+      for (int j = 0; j < 4; ++j) {
+        const double part = double(world[i][j]) * c.view_projection[j][k];
+        v += part;
+        size += std::fabs(part);
+      }
+      most = std::max(most, size);
+      apart = std::max(apart, std::fabs(v - seen[i][k]));
+    }
+    same &= apart <= 1e-4 * most + 1e-7;  // (the game multiplies in single precision)
+  }
+  return same;
+}
+
 inline bool RegisterUsed(const u32 used[8], u32 r) { return (used[r / 32] >> (r % 32)) & 1u; }
 
 // The draw's motion words (sc.motion) and, for a scene draw, the previous constants bound at UBO 4 on the list.
@@ -8372,6 +8665,7 @@ void MotionPrepareLocked(const GuestDevice &device, const DrawCall &call, const 
                          const ShaderRecord *ps, const VertexDeclarationRecord &declaration,
                          const FloatConstants &vs_constants, const u32 *vs_used, const Targets &targets,
                          SharedConstants &sc) {
+  g_motion_zero = false;
   const int32_t mode = MotionMode();
   if (!mode || !vs || !ps || !targets.color_count || !targets.depth || targets.stand_in)
     return;
@@ -8408,17 +8702,31 @@ void MotionPrepareLocked(const GuestDevice &device, const DrawCall &call, const 
     const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
     parts[n++] = (uint64_t(stream) << 32) | (device.VertexFetchWord(fetch_index, 0) & ~3u);
   }
-  const uint64_t base_key = XXH3_64bits(parts, n * sizeof(uint64_t));
   MotionFrame &cur = m.frames[m.cur];
-  const uint32_t rank = cur.ranks[base_key]++;
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation_still): what is blended or writes no depth writes no motion either
+  // (DrawStateLocked): without the motion part, but for a mesh already drawn with it this frame (its depths are compared
+  // for equality: the same code for its position).
+  const bool light = MotionStillOn();
+  const uint64_t mesh = light ? XXH3_64bits_withSeed(parts + 2, (n - 2) * sizeof(uint64_t), call.count) : 0;
+  const bool twice = light && cur.twice.Find(mesh);
+  if (light && !twice) {
+    const d3d::ControlPacket &cp = device.dev().m_ControlPacket;
+    if ((u32(cp.BlendControl0) & 0x1FFF1FFF) != 0x00010001 || (u32(cp.DepthControl) & 6u) != 6u) {
+      ++m.plain;
+      return;
+    }
+  }
+  const uint64_t base_key = XXH3_64bits(parts, n * sizeof(uint64_t));
+  const uint32_t rank = cur.ranks.At(base_key, 0)++;
   const uint64_t key = XXH3_64bits_withSeed(&base_key, sizeof(base_key), rank + 1);
   const uint64_t loose_base = XXH3_64bits(loose_parts, sizeof(loose_parts));
-  const uint32_t loose_rank = cur.loose_ranks[loose_base]++;
+  const uint32_t loose_rank = cur.loose_ranks.At(loose_base, 0)++;
   const uint64_t loose_key = XXH3_64bits_withSeed(&loose_base, sizeof(loose_base), loose_rank + 1);
   // This frame's block: the registers as the shader sees them.
-  const uint32_t at = uint32_t(cur.blocks.size());
-  cur.blocks.emplace_back();
-  u8 *now = cur.blocks.back().bytes;
+  const uint32_t at = cur.count++;
+  if (at == cur.blocks.size())
+    cur.blocks.emplace_back();
+  u8 *now = cur.blocks[at].bytes;
   for (u32 r = 0; r < 256; ++r) {
     u32 lanes[4];
     std::memcpy(lanes, vs_constants.Register(r), 16);
@@ -8434,18 +8742,103 @@ void MotionPrepareLocked(const GuestDevice &device, const DrawCall &call, const 
         std::memcpy(now + l.reg * 16, l.value, 16);
     }
   }
-  cur.index.emplace(key, at);
-  cur.loose_index.emplace(loose_key, at);
+  cur.index.At(key, at);
+  cur.loose_index.At(loose_key, at);
   // Last frame's block of the same draw (by the full key, else by the loose one), or this one (no motion).
   const MotionFrame &prev = m.frames[m.cur ^ 1];
-  auto it = prev.index.find(key);
-  bool found = it != prev.index.end();
-  if (!found) {
-    it = prev.loose_index.find(loose_key);
-    found = it != prev.loose_index.end();
+  const uint32_t *it = prev.index.Find(key);
+  if (!it)
+    it = prev.loose_index.Find(loose_key);
+  bool found = it != nullptr;
+  uint32_t last = found ? *it : 0;
+  // perf/exact-cpu (2026-12-31, frame generation): a mesh drawn many times (the towers of a background) is told apart by its rank
+  // alone: as the camera turns and one leaves the view, each of the others took its neighbour's last place, a motion of
+  // its own that is not there. The copy with the same World matrix is the one that stood there; else the nearest, if it is within
+  // reach of a frame; else it has just come into view (none: it goes with the camera, fgen_motion_ps.glsl).
+  if (fgen::InRun() && fgen::Steady()) {
+    const uint64_t world_key = XXH3_64bits_withSeed(now, 64, base_key);
+    cur.world_index.At(world_key, at);
+    const uint32_t *copies = prev.ranks.Find(base_key);
+    if (const uint32_t *same = prev.world_index.Find(world_key)) {
+      m.copies_other += !found || last != *same;
+      last = *same;
+      found = true;
+    } else if (found && copies && (*copies > 1 || rank)) {
+      float here[16], there[16], least = 1.5f;
+      std::memcpy(here, now, 64);
+      const uint32_t was = last;
+      found = false;
+      const uint32_t n = std::min(*copies, 64u);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t *one = prev.index.Find(XXH3_64bits_withSeed(&base_key, sizeof(base_key), i + 1));
+        if (!one)
+          continue;
+        std::memcpy(there, prev.blocks[*one].bytes, 64);
+        float apart = 0.0f;
+        for (int k = 0; k < 16; ++k)
+          apart = std::max(apart, std::fabs(here[k] - there[k]));
+        if (apart < least) {
+          least = apart;
+          last = *one;
+          found = true;
+        }
+      }
+      if (!found)
+        ++m.copies_new;
+      else
+        m.copies_other += last != was;
+    }
   }
-  const u8 *before = found ? prev.blocks[it->second].bytes : now;
+  const u8 *before = found ? prev.blocks[last].bytes : now;
+  bool still = false;
+  if (fgen::InRun()) {
+    // The frame's camera: the first draw whose own registers agree with each other.
+    if (!cur.camera.set) {
+      MotionCameraSet(cur.camera, now);
+      cur.camera.set = MotionCameraIs(cur.camera, now);
+    }
+    cur.blocks[at].camera = cur.camera.set && MotionCameraIs(cur.camera, now);
+    // Standing still: the same World matrix and everything else its position depends on, seen by the frame's camera in both
+    // frames: its motion is the camera's, which fgen_motion_ps.glsl makes where a motion of zero is written. What the last
+    // frame did not have is given none (zero) as before.
+    if (light)
+      MotionBonesNote(m, cur, at);
+    if (light && twice)
+      ++m.moves[0];
+    if (light && !twice) {
+      still = !found;
+      if (!found) {
+      } else if (!cur.blocks[at].camera || !prev.blocks[last].camera) {
+        ++m.moves[1];
+      } else if (std::memcmp(now, before, 64) != 0) {
+        ++m.moves[2];
+      } else if ((sc.booleans[0] & 1u) && !MotionBonesStill(m, now, before)) {
+        ++m.moves[3];
+      } else {
+        const PositionRegisters *p = PositionRegistersOf(vs->hash);
+        m.moves[5] += !p;
+        if (p) {
+          still = true;
+          for (int w = 0; still && w < 4; ++w)
+            for (uint64_t left = p->used[w]; still && left; left &= left - 1) {
+              const u32 r = u32(w * 64 + std::countr_zero(left));
+              still = std::memcmp(now + r * 16, before + r * 16, 16) == 0;
+            }
+          m.moves[4] += !still;
+        }
+      }
+    }
+  }
   (found ? m.matched : m.unmatched)++;
+  if (found && m.camera_draws < MotionState::kCameraDraws && fgen::InRun()) {
+    // (Another object than the last one taken: parts of one share their matrix.)
+    const uint32_t n = m.camera_draws;
+    if (!n || std::memcmp(m.camera_now[n - 1], now + 8 * 16, 64) != 0) {
+      std::memcpy(m.camera_now[n], now + 8 * 16, 64);
+      std::memcpy(m.camera_before[n], before + 8 * 16, 64);
+      ++m.camera_draws;
+    }
+  }
   static const bool steps = REXCVAR_GET(fnxf_xiii_diag_camera_steps);
   if (steps && found && (m.step_key == key || (!m.step_key && call.count >= 3000))) {
     m.step_key = key;
@@ -8458,6 +8851,26 @@ void MotionPrepareLocked(const GuestDevice &device, const DrawCall &call, const 
     }
     m.step = sum;
   }
+  if (!m.proj_set) {
+    auto reg = [&](u32 r, u32 lane) {
+      float v;
+      std::memcpy(&v, now + r * 16 + lane * 4, 4);
+      return v;
+    };
+    m.proj[0] = reg(165, 0);
+    m.proj[1] = reg(166, 1);
+    m.proj[2] = reg(167, 2);
+    m.proj[3] = reg(168, 2);
+    m.proj_set = true;
+  }
+  if (still) {
+    ++m.still;
+    g_motion_zero = true;
+    return;
+  }
+  ++m.whole;
+  if (light)
+    cur.twice.At(mesh, 1);
   constexpr u32 kBytes = (kFloatConstantsUboBytes + 255u) & ~255u;  // deko3d's uniform sizes are 256-byte multiples
   UploadAllocation alloc = Video::UploadsLocked().AllocateWithRoom(kBytes, kBytes, 256);
   if (!alloc)
@@ -8482,18 +8895,153 @@ void MotionPrepareLocked(const GuestDevice &device, const DrawCall &call, const 
       m.jitter_mixed = true;
     }
   }
-  if (!m.proj_set) {
-    auto reg = [&](u32 r, u32 lane) {
-      float v;
-      std::memcpy(&v, now + r * 16 + lane * 4, 4);
-      return v;
-    };
-    m.proj[0] = reg(165, 0);
-    m.proj[1] = reg(166, 1);
-    m.proj[2] = reg(167, 2);
-    m.proj[3] = reg(168, 2);
-    m.proj_set = true;
+}
+
+// perf/exact-cpu (2026-12-31, frame generation): the camera's motion between the last frame and this one, for what no draw gave
+// a motion (the sky, what has just come into view): with M = World * View * Projection, a still object's last clip position is
+// its present one times inverse(M now) * M then, the same for all of them whatever their World is. Taken from the frame's first
+// objects: the one most of the others agree with (at least three do), so a moving one is never taken for the scene.
+bool Inverse4(const double (&a)[4][4], double (&out)[4][4]) {
+  double w[4][8];
+  double most = 0.0;
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k) {
+      w[i][k] = a[i][k];
+      w[i][k + 4] = i == k;
+      most = std::max(most, std::fabs(a[i][k]));
+    }
+  for (int c = 0; c < 4; ++c) {
+    int p = c;
+    for (int i = c + 1; i < 4; ++i)
+      if (std::fabs(w[i][c]) > std::fabs(w[p][c]))
+        p = i;
+    if (!(std::fabs(w[p][c]) > most * 1e-12))
+      return false;
+    std::swap(w[p], w[c]);
+    const double by = 1.0 / w[c][c];
+    for (double &v : w[c])
+      v *= by;
+    for (int i = 0; i < 4; ++i)
+      if (const double f = w[i][c]; i != c && f != 0.0)
+        for (int k = 0; k < 8; ++k)
+          w[i][k] -= f * w[c][k];
   }
+  for (int i = 0; i < 4; ++i)
+    std::memcpy(out[i], w[i] + 4, sizeof(out[i]));
+  return true;
+}
+
+// From the game's own camera of the two frames, when their draws agree with it: exact, no matrix is inverted by elimination.
+bool CameraMotionFromCameras(const MotionCamera &now, const MotionCamera &then, float (&out)[16]) {
+  const double px = now.projection[0][0], py = now.projection[1][1], a = now.projection[2][2], b = now.projection[3][2];
+  // (x, y, z, w) = (px X, py Y, a Z + b, -Z) of a position (X, Y, Z) before the camera, as all of the game's projections.
+  const auto &p = now.projection;
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k)
+      if (p[i][k] != 0.0f && !(i == k && i < 3) && !(i == 3 && k == 2) && !(i == 2 && k == 3))
+        return false;
+  if (px == 0.0 || py == 0.0 || b == 0.0 || p[2][3] != -1.0f)
+    return false;
+  const double before[4][4] = {{1.0 / px, 0, 0, 0}, {0, 1.0 / py, 0, 0}, {0, 0, 0, 1.0 / b}, {0, 0, -1.0, a / b}};
+  double world[4][4];  // before the camera to the world
+  for (int i = 0; i < 3; ++i) {
+    for (int k = 0; k < 3; ++k)
+      world[i][k] = now.to_world[k][i];
+    world[i][3] = 0.0;
+    world[3][i] = now.to_world[i][3];
+  }
+  world[3][3] = 1.0;
+  double clip_to_world[4][4];
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k) {
+      double v = 0.0;
+      for (int j = 0; j < 4; ++j)
+        v += before[i][j] * world[j][k];
+      clip_to_world[i][k] = v;
+    }
+  for (int i = 0; i < 4; ++i)
+    for (int k = 0; k < 4; ++k) {
+      double v = 0.0;
+      for (int j = 0; j < 4; ++j)
+        v += clip_to_world[i][j] * then.view_projection[j][k];
+      out[i * 4 + k] = float(v);
+    }
+  return true;
+}
+
+bool CameraMotionLocked(float (&out)[16]) {
+  MotionState &m = g_motion;
+  constexpr uint32_t kMost = MotionState::kCameraDraws;
+  constexpr double kPoints[4][3] = {{-0.7, -0.6, 0.99}, {0.7, -0.6, 0.9}, {-0.7, 0.6, 0.9}, {0.7, 0.6, 0.99}};
+  uint32_t best_votes = 0;
+  // A register is a row (position * M), as the projection's (seen on the console: these agree as the camera turns).
+  {
+    double motion[kMost][4][4], seen[kMost][4][2];
+    bool ok[kMost] = {};
+    for (uint32_t d = 0; d < m.camera_draws; ++d) {
+      double now[4][4], then[4][4], back[4][4];
+      for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 4; ++k) {
+          now[i][k] = m.camera_now[d][i * 4 + k];
+          then[i][k] = m.camera_before[d][i * 4 + k];
+        }
+      if (!Inverse4(now, back))
+        continue;
+      for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 4; ++k) {
+          double v = 0.0;
+          for (int j = 0; j < 4; ++j)
+            v += back[i][j] * then[j][k];
+          motion[d][i][k] = v;
+        }
+      ok[d] = true;
+      for (int p = 0; p < 4; ++p) {
+        double c[4];
+        for (int k = 0; k < 4; ++k)
+          c[k] = kPoints[p][0] * motion[d][0][k] + kPoints[p][1] * motion[d][1][k] + kPoints[p][2] * motion[d][2][k] +
+                 motion[d][3][k];
+        ok[d] &= c[3] > 1e-6;
+        seen[d][p][0] = c[0] / c[3];
+        seen[d][p][1] = c[1] / c[3];
+      }
+    }
+    for (uint32_t d = 0; d < m.camera_draws; ++d) {
+      if (!ok[d])
+        continue;
+      uint32_t votes = 0;
+      for (uint32_t e = 0; e < m.camera_draws; ++e) {
+        bool same = ok[e];
+        for (int p = 0; same && p < 4; ++p)
+          same = std::fabs(seen[d][p][0] - seen[e][p][0]) < 0.003 && std::fabs(seen[d][p][1] - seen[e][p][1]) < 0.005;
+        votes += same;
+      }
+      if (votes > best_votes) {
+        best_votes = votes;
+        for (int i = 0; i < 16; ++i)
+          out[i] = float(motion[d][i / 4][i % 4]);
+      }
+    }
+  }
+  bool found = best_votes >= 3;
+  if (const MotionCamera &now = m.frames[m.cur].camera, &then = m.frames[m.cur ^ 1].camera; MotionStillOn() && now.set && then.set) {
+    float exact[16];
+    if (CameraMotionFromCameras(now, then, exact)) {
+      std::memcpy(out, exact, sizeof(exact));
+      found = true;
+    }
+  }
+  (found ? m.camera_found : m.camera_not)++;
+  {
+    // How even the game's own steps are as the camera turns: the middle of the picture, a frame apart.
+    const double w = 0.99 * out[11] + out[15], step = found && w > 1e-6 ? (0.99 * out[8] + out[12]) / w * 640.0 : 0.0;
+    if (std::fabs(step) > 4.0 && step * m.turn > 0.0 && std::fabs(m.turn) > 4.0) {
+      m.turn_sum += std::fabs(step);
+      m.turn_uneven += std::fabs(step - m.turn);
+      ++m.turns;
+    }
+    m.turn = step;
+  }
+  return found;
 }
 
 // fnxf_xiii (2026-11-06, FSR 3): what this frame's scene left for FSR (render/fsr3.h).
@@ -8505,6 +9053,14 @@ Fsr3SceneInputs MotionSceneInputsLocked() {
     return in;  // no motion target written this frame
   in.motion = t.texture.get();
   in.depth = t.scene_depth;
+  // (What is drawn after the copy without its motion, the restores and the effects, leaves the motion of what is behind.)
+  if (t.depth_copy_frame == t.frame && t.depth_copy_draws == t.motion_draws)
+    in.depth_copy_slot = t.depth_copy_slot;
+  else if (t.depth_copy_frame == t.frame) {
+    static uint32_t told = 0;
+    if (told++ < 3)
+      RGPU_INFO("[motion] depth copy not taken: {} scene draws at the copy, {} now", t.depth_copy_draws, t.motion_draws);
+  }
   in.max_width = t.width;
   in.max_height = t.height;
   in.width = t.width;
@@ -8528,6 +9084,8 @@ Fsr3SceneInputs MotionSceneInputsLocked() {
   in.drawn_jitter[0] = m.drawn_jitter[0];
   in.drawn_jitter[1] = m.drawn_jitter[1];
   in.jitter_mixed = m.jitter_mixed;
+  if (fgen::InRun())
+    in.camera = CameraMotionLocked(in.camera_motion);
   return in;
 }
 
@@ -9074,6 +9632,22 @@ void ChainClassesNote(const u8 *device_state, const DrawCall &call, const Replay
             100.0 * double(fetch_only) / double(total), 100.0 * double(geometry_only) / double(total), line);
   counts.clear();
 }
+
+#if defined(PLUME_DEKO3D)
+// perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation): right after the draw that finishes the picture (the game's upscale,
+// or a 1280x720 scene's copy), before the interface: kept for the generated image (render/fgen.cpp).
+[[gnu::noinline, gnu::cold]] void KeepFinishedPictureLocked(const GuestDevice &device, const ShaderRecord *ps,
+                                                            const Targets &targets) {
+  if (targets.color_count != 1 || !targets.colors[0] || (ps->hash == kSceneCopyPs && !PictureCopy(device, ps)) ||
+      !fgen::CaptureLocked(State(), targets.colors[0], MotionSceneInputsLocked()))
+    return;
+  g_motion_target.layout = plume::RenderTextureLayout::SHADER_READ;
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+}
+#endif
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
 #if defined(PLUME_DEKO3D)
@@ -9642,6 +10216,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover): the draw's colour targets whose content a resolve destination holds,
   // before its textures are bound (a destination it samples may be one of them).
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_restore_skip): a draw that puts back what its depth target holds.
+  if (g_restore_check_state)
+    DepthRestoreCheckLocked();
+  if (ps && ps->hash == kDepthRestorePs && targets.depth &&
+      DepthRestoreNothingLocked(device, call, *vs, targets, declaration, shader_strides, vs_constants))
+    return true;
   g_colour_take_pending_count = 0;
   if (!g_colour_tracked.empty())
     ColourHandOverDrawStartLocked(device, call, vs, ps, targets, declaration, shader_strides, vs_constants);
@@ -10079,7 +10659,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // 914's bit 2 (reserved bit 10; render/pipeline.cpp gives the shaders the constant), set for a draw whose motion
   // word is (MotionPrepareLocked: a scene draw with FSR 3.1 on). After the reuse block: its keys are kept without the
   // bit.
-  key.reserved = (key.reserved & ~0x700u) | (sc.motion ? 0x400u : 0u);
+  key.reserved = (key.reserved & ~0xF00u) | (sc.motion ? 0x400u : 0u);
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_gather): after the reuse block too.
+  if (ps && ps->entry && (ps->entry->shaderFlags & kShaderFlagShadowGather) &&
+      ShadowGatherDrawLocked(device, (ps->entry->shaderFlags >> 8) & 31u, filters))
+    key.reserved |= 0x800u;
   if (DiagCountsOn()) {  // fnxf_xiii (2026-10-20, from sa2-nx, fnxf_xiii_renut_lean_diagnostics)
     // fnxf_xiii (package 28, a census): draws that write no colour, nothing at all, or part of a target's channels.
     const u32 used_mask = key.color_count ? key.color_mask & ((1u << (4 * key.color_count)) - 1u) : 0u;
@@ -10188,6 +10772,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     key.blend_skip = 0;
     key.output_trim = 0;
     LogUpscaleOnce(UpscaleFilter(), ps_constants);
+#if defined(PLUME_DEKO3D)
+    // perf/exact-cpu (2026-12-31, fnxf_xiii_lanczos_table)
+    static const bool table_on = IsDeko3D() && REXCVAR_GET(fnxf_xiii_lanczos_table);
+    if (table_on && used == 1 && !scene_copy_up && upscale_576 && !DrsOn() && !RexAbFlipped(kRexAbLanczosTable) &&
+        fnxf_xiii::RenderHeight() == 576 && targets.color_count == 1 &&
+        targets.colors[0]->scale.Size(targets.colors[0]->width) == 1280 &&
+        targets.colors[0]->scale.Size(targets.colors[0]->height) == 720) {
+      if (g_lanczos_table == 0)
+        g_lanczos_table = 1;  // made at the next clear, for the next frame
+      if (g_lanczos_table == 2) {
+        host_ps = s.lanczos2_table_ps.get();
+        key.reserved |= 128u;
+      }
+    }
+#endif
   }
   // fnxf_xiii (2026-10-20, from sa2-nx, fnxf_xiii_renut_chain_reuse): the previous draw's pipeline for its key again when no lookup was made
   // since and no prebuilt pipeline came in (PipelineLookupsLocked): GetPipelineLocked would answer the same.
@@ -10220,9 +10819,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     preuse = {hint.seq, PipelineLookupsLocked(), prebuild_epoch, pipeline, key.reserved};
   // fnxf_xiii (2026-11-06, fnxf_xiii_motion_vectors): a scene draw with its motion (MotionPrepareLocked), not blended
   // and writing depth, writes the motion target (BindTargets); blended ones (effects) leave it.
-  const bool motion_write = (sc.motion & 1u) && key.color_count &&
+  const bool motion_write = ((sc.motion & 1u) || g_motion_zero) && key.color_count &&
                             (key.blend_control[0] & 0x1FFF1FFF) == 0x00010001 && (key.depth_control & 2) &&
                             (key.depth_control & 4);
+  g_motion_target.motion_draws += motion_write;
   // fnxf_xiii (2026-11-08, fnxf_xiii_lazy_resolve_mips): host levels made now for textures this draw samples into a
   // smaller target (before its targets are bound: the levels are drawn with their own).
   if (PendingMipsLocked()) {
@@ -10245,7 +10845,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
         if (g_colour_take_pending_count)
           ColourHandOverDrawBindLocked();
         g_colour_ho_draw_checked = true;
+        // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_later): the same test as the count of the depth's writes below.
+        const u32 dc = key.depth_control;
+        g_bind_keeps_depth = !((dc & 2) && (dc & 4)) && !((dc & 1) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0);
         const bool bound = BindTargets(targets);
+        g_bind_keeps_depth = false;
         g_colour_ho_draw_checked = false;
         g_motion_target.wanted = false;  // other binds (clears, resolves) bind as usual
         return bound;
@@ -10350,6 +10954,11 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // fnxf_xiii (2026-10-20, fnxf_xiii_deko3d_skin_once, FurSkinLocked): the fur's vertex shaders skin once a frame. The
   // pipeline has constant 913 under the same condition (pipeline.cpp); the mode word goes to the GPU with the pushed
   // shared constants (one 64-byte line again).
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_lanczos_table): the table as the 2D texture of fetch constant 1, which the upscale does not read.
+  if (host_ps && host_ps == s.lanczos2_table_ps.get()) {
+    sc.texture_indices[0][1] = g_lanczos_table_slot;
+    PushSharedConstants(cmd, sc);
+  }
   if (pushed && !export_count && fetch_window && IsSkinOnceVs(vs->hash) && fnxf_xiii::renut_gpu::SkinOnceOn() &&
       !(key.reserved & 4u) && !call.tessellation && geometry.instance_count == 1 && !geometry.per_instance) {
     if (const u32 mode = FurSkinLocked(s, cmd, vs, geometry, sc, fetch_window)) {
@@ -10643,6 +11252,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_bound.layout = false;
     g_bound.viewport_set = false;
   }
+#if defined(PLUME_DEKO3D)
+  if (ps && (ps->hash == kGameUpscalePs || ps->hash == kSceneCopyPs) && fgen::InRun()) [[unlikely]]
+    KeepFinishedPictureLocked(device, ps, targets);
+#endif
   return true;
 }
 
@@ -11949,8 +12562,58 @@ namespace {
 // through the 8-bit view of that EDRAM, then adds the glow particles through a
 // 16-bit float view; the float target kept the frames before, and the glow
 // piled up into drips.
+// perf/exact-cpu (2026-12-31, fnxf_xiii_lanczos_table): the weights of the Lanczos-2 upscale, 1024x576 to 1280x720, made once (shaders/deko3d/
+// lanczos_table_ps.glsl), between two draws. 0 not asked for, 1 asked for, 2 there, 3 cannot be made.
+void MakeLanczosTableLocked() {
+  static std::unique_ptr<plume::RenderTexture> table;
+  static std::unique_ptr<plume::RenderTextureView> view;
+  static std::unique_ptr<plume::RenderFramebuffer> framebuffer;
+  auto &s = State();
+  plume::RenderCommandList *cmd = s.command_list;
+  g_lanczos_table = 3;
+  if (!s.lanczos_table_pipeline || !cmd)
+    return;
+  constexpr plume::RenderFormat kFormat = plume::RenderFormat::R32G32B32A32_FLOAT;
+  table = s.device->createTexture(plume::RenderTextureDesc::ColorTarget(1280, 2, kFormat));
+  if (!TextureCreated(table.get()))
+    return;
+  table->setName("renut lanczos weights");
+  view = table->createTextureView(plume::RenderTextureViewDesc::Texture2D(kFormat));
+  const plume::RenderTexture *targets[] = {table.get()};
+  framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+  const uint32_t slot = view && framebuffer ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+  if (slot == kInvalidDescriptor)
+    return;
+  Video::SetTextureSlotLocked(slot, table.get(), view.get());
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(table.get(), plume::RenderTextureLayout::COLOR_WRITE));
+  cmd->setFramebuffer(framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, 1280.0f, 2.0f));
+  cmd->setScissors(plume::RenderRect(0, 0, 1280, 2));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(s.lanczos_table_pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);
+  UtilityPush push{};
+  push.scale[0] = push.scale[1] = 1.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(table.get(), plume::RenderTextureLayout::SHADER_READ));
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  g_lanczos_table_slot = slot;
+  g_lanczos_table = 2;
+  RGPU_INFO("[upscale] Lanczos-2's weights read from a table (fnxf_xiii_lanczos_table)");
+}
+
 void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
                   float depth, u32 stencil) {
+  if (g_lanczos_table == 1)
+    MakeLanczosTableLocked();
   if (fnxf_xiii::renut_gpu::ResolveTraceOn()) {
     RGPU_INFO("[trace] clear {:X} rect ({},{})-({},{}) of {}x{}", flags, rect.left, rect.top, rect.right, rect.bottom,
               t.width, t.height);
@@ -12089,6 +12752,39 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);
   TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation): the scene's depth, readable without its samples (here also when
+  // the resolve was left for later, fnxf_xiii_deko3d_depth_later: the depth has not changed since).
+  // A target the game draws in tiles is resolved tile by tile: the copy is there once its parts cover the target.
+  if (surface == g_motion_target.scene_depth && !sample && dest->slot != UINT32_MAX) {
+    MotionTargetState &t = g_motion_target;
+    const bool usable = dest_x == src.x1 && dest_y == src.y1 && dest->alloc_width == surface->scale.Size(surface->width) &&
+                        dest->alloc_height == surface->scale.Size(surface->height) && !(dest->view_swizzle & 7u) &&
+                        !dest->view_swap_red_blue;
+    MotionTargetState::DepthCopy *part = nullptr;
+    for (MotionTargetState::DepthCopy &c : t.depth_copies)
+      if (c.slot == dest->slot && c.frame == t.frame)
+        part = &c;
+    if (!part) {
+      part = &t.depth_copies[t.next_depth_copy++ % std::size(t.depth_copies)];
+      *part = {dest->slot, t.frame, 0};
+    }
+    if (!src.x1 && !src.y1)
+      part->area = 0;
+    part->area += usable ? uint64_t(src.x2 - src.x1) * uint64_t(src.y2 - src.y1) : 0;
+    if (usable && part->area >= uint64_t(surface->width) * surface->height) {
+      t.depth_copy_slot = dest->slot;
+      t.depth_copy_frame = t.frame;
+      t.depth_copy_draws = t.motion_draws;
+    }
+    static uint32_t told = 0;
+    if (told < 8) {
+      ++told;
+      RGPU_INFO("[motion] depth copy: slot {}, ({},{})-({},{}) at ({},{}), {}x{}, swizzle {:03X}, frame {}, draws {}, usable {}, "
+                "area {}",
+                dest->slot, src.x1, src.y1, src.x2, src.y2, dest_x, dest_y, dest->alloc_width, dest->alloc_height,
+                dest->view_swizzle, t.frame, t.motion_draws, usable, part->area);
+    }
+  }
 
   // The draw path binds its own layout, pipeline, targets and viewport again.
   g_bound.framebuffer = nullptr;
@@ -12134,11 +12830,15 @@ bool HoldsColour(const HostTexture &d) {
 }
 bool ColourMaterialiseLocked(HostTexture &d);
 bool ColourTakeAtRetireLocked(HostTexture &d, HostSurface &s);
+void ShadowPairChangedLocked(int8_t pair);
+uint64_t g_resolve_order = 0;
 
 // Draws the resolve left out into the destination's own targets, from where its content is.
 bool MaterialiseLocked(HostTexture &d, bool words) {
   if (HoldsColour(d))
     return ColourMaterialiseLocked(d);  // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover)
+  ShadowPairChangedLocked(d.handed_from ? d.handed_from->pair : d.held ? d.held->pair : int8_t(-1));
+  words = words || d.handed_words;  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): as it would have been
   ++g_texture_epoch;
   const ClearRect src{d.last_src[0], d.last_src[1], d.last_src[2], d.last_src[3]};
   if (HostSurface *source = d.handed_from) {
@@ -12184,8 +12884,15 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                            bool words) {
   const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) &&
                      dest_x == 0 && dest_y == 0;
-  const bool can = IsDeko3D() && fnxf_xiii::renut_gpu::DepthHandOverOn() && !words && whole && s->texture &&
-                   s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): with its words too: they are drawn when read, from the
+  // image (EnsureDepthWordsLocked, DrawDepthIntoLocked), or before the target changes (MaterialiseLocked).
+  const bool later = words && fnxf_xiii::renut_gpu::ShadowWordsDirectOn();
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_later): one sample of a 2x target too. No view shows one sample, so a
+  // draw that samples the destination has the resolve drawn first (DepthHandOverSlotLocked), from the image still unchanged;
+  // draws that only test the depth leave it there (BindTargets). A resolve nothing samples is never drawn.
+  const bool one_of_two = s->samples == plume::RenderSampleCount::COUNT_2 && DepthLaterOn();
+  const bool can = IsDeko3D() && fnxf_xiii::renut_gpu::DepthHandOverOn() && (!words || later) && whole && s->texture &&
+                   (s->samples == plume::RenderSampleCount::COUNT_1 || one_of_two) && d->width == s->width &&
                    d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
                    d->alloc_height == s->scale.Size(s->height) && d->dimension == TextureDimension::Tex2D &&
                    !d->stacked && d->extra_levels == 0 && d->mip_levels == 1;
@@ -12207,6 +12914,8 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   d->handed_from = s;
   d->handed_generation = s->generation;
   d->handed_writes = s->writes;
+  d->handed_words = later;
+  d->resolve_order = ++g_resolve_order;
   ++s->handed;
   g_handed.push_back(d);
   ++g_texture_epoch;
@@ -12214,8 +12923,401 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Shadow pairs (perf/exact-cpu, 2026-12-31, fnxf_xiii_deko3d_shadow_pairs)
+// ---------------------------------------------------------------------------
+// The game draws its two 1024x1024 shadow cascades into one depth target, one after the other, resolves each and samples
+// both as one 1024x2048 24_8 texture. The hand-over already lets each destination keep the image its cascade was drawn
+// in; here those images are the two halves of one 1024x2048 depth image, so the texture put together is that image
+// itself: nothing is drawn or copied. Read through the same kind of view as any depth the hand-over leaves in place.
+//
+// A pair is a whole image and two halves over its memory, each given out as a target's image and coming back when a
+// destination gives it up. The target gets, when a destination takes its image: the other half after the cascade resolved
+// first, else the first half of a pair whose two halves are back. Where a half is written, given up or drawn after all,
+// the pair's serial changes and the texture read from it is put together again as before. Anything else (another order,
+// size, no pair free) goes the way it went.
+struct ShadowPair {
+  std::unique_ptr<plume::RenderTexture> whole;
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
+  std::vector<DepthImage::View> views, words_views;  // its depth; its 32-bit words (fnxf_xiii_deko3d_shadow_words_view)
+  DepthImage half[2];
+  bool out[2] = {};
+  bool dead = false;
+  uint64_t serial = 1;
+};
+ShadowPair g_shadow_pairs[4];
+uint32_t g_shadow_pair_count = 0;
+uint8_t g_shadow_first_half = 0;
+uint64_t g_shadow_pair_stats[3];  // read in place, put together as before though the pairs are on, halves given out
+
+bool ShadowPairsOn() {
+  static const bool on = IsDeko3D() && REXCVAR_GET(fnxf_xiii_deko3d_shadow_pairs) && fnxf_xiii::renut_gpu::ShadowWordsDirectOn();
+  return on;
+}
+
+void ShadowPairChangedLocked(int8_t pair) {
+  if (pair < 0)
+    return;
+  ++g_shadow_pairs[pair].serial;
+  ++g_texture_epoch;
+}
+
+}  // namespace
+void ShadowPairLostLocked(int8_t pair, uint8_t half) {
+  if (pair < 0)
+    return;
+  g_shadow_pairs[pair].dead = true;
+  g_shadow_pairs[pair].out[half] = false;  // gone: MakeShadowPairLocked can use the place again once the other is not out
+  ShadowPairChangedLocked(pair);
+}
+namespace {
+
+// The image goes back to its pair, or for good.
+void GiveBackDepthImageLocked(DepthImage &image) {
+  if (image.pair < 0) {
+    if (image.texture)
+      RetireDepthImageLocked(image);
+    return;
+  }
+  const int8_t p = image.pair;
+  const uint8_t h = image.half;
+  g_shadow_pairs[p].half[h] = std::move(image);
+  g_shadow_pairs[p].out[h] = false;
+  image = DepthImage();
+  ShadowPairChangedLocked(p);
+}
+
+bool TakeHalfLocked(int8_t p, uint8_t h, DepthImage &out) {
+  ShadowPair &pair = g_shadow_pairs[p];
+  if (pair.dead || pair.out[h] || !pair.half[h].texture)
+    return false;
+  out = std::move(pair.half[h]);
+  pair.half[h] = DepthImage{};
+  pair.out[h] = true;
+  ++g_shadow_pair_stats[2];
+  ShadowPairChangedLocked(p);
+  return true;
+}
+
+// A pair one of whose halves went for good (its target or destination retired: another place, another size) leaves its
+// place to a new one, once nothing holds its other half. Before (version 35) the places were never used again: after the
+// second such loss the copy was back until the game was left (0.76 ms of GPU a frame, console, 2026-12-31).
+bool FreeDeadPairLocked(ShadowPair &pair) {
+  if (!pair.dead || pair.out[0] || pair.out[1])
+    return false;
+  for (DepthImage &image : pair.half) {
+    image.pair = -1;
+    if (image.texture)
+      RetireDepthImageLocked(image);
+    image = DepthImage();
+  }
+  FreeDepthViews(pair.views);
+  FreeDepthViews(pair.words_views);
+  Video::RetireLocked(std::move(pair.whole));  // after its halves: they lie in its memory
+  pair.dead = false;
+  ++pair.serial;  // kept from one pair to the next: a texture read from the old one is stale
+  ++g_texture_epoch;
+  return true;
+}
+
+bool MakeShadowPairLocked(const HostSurface &s) {
+#if defined(PLUME_DEKO3D)
+  static bool never = false;
+  if (never)
+    return false;
+  uint32_t place = g_shadow_pair_count;
+  for (uint32_t i = 0; i < g_shadow_pair_count; ++i)
+    if ((FreeDeadPairLocked(g_shadow_pairs[i]) || !g_shadow_pairs[i].whole) && place == g_shadow_pair_count)
+      place = i;
+  if (place >= 4)
+    return false;
+  ShadowPair &pair = g_shadow_pairs[place];
+  const uint32_t w = s.scale.Size(s.width), h = s.scale.Size(s.height);
+  plume::RenderDevice *device = Video::Device();
+  pair.whole = device->createTexture(
+      plume::RenderTextureDesc::DepthTarget(w, h * 2, s.format, plume::RenderMultisampling(s.samples)));
+  if (!TextureCreated(pair.whole.get())) {
+    pair.whole.reset();
+    return false;
+  }
+  pair.whole->setName("renut shadow pair");
+  pair.format = s.format;
+  for (uint32_t i = 0; i < 2; ++i) {
+    DepthImage &image = pair.half[i];
+    image.texture = plume::Deko3DCreateHalf(
+        device, pair.whole.get(),
+        plume::RenderTextureDesc::DepthTarget(w, h, s.format, plume::RenderMultisampling(s.samples)), i);
+    if (!image.texture) {
+      pair.half[0] = DepthImage();
+      pair.half[1] = DepthImage();
+      pair.whole.reset();
+      never = true;  // the layouts do not fit: never again
+      RGPU_WARN("[shadow pairs] a {}x{} depth image is not two halves: as before", w, h * 2);
+      return false;
+    }
+    image.generation = NextImageGenerationLocked();
+    image.host_width = w;
+    image.host_height = h;
+    image.format = s.format;
+    image.samples = s.samples;
+    image.format_word = s.format_word;
+    image.pair = int8_t(place);
+    image.half = uint8_t(i);
+  }
+  if (place == g_shadow_pair_count)
+    ++g_shadow_pair_count;
+  static uint32_t made = 0;
+  if (++made <= 16 || made % 64 == 0)
+    RGPU_INFO("[shadow pairs] pair {} of {}x{} (made {})", place + 1, w, h * 2, made);
+  return true;
+#else
+  return false;
+#endif
+}
+
+// The image 's' gets for the one 'd' is about to take, from the pairs; false: as before.
+bool NextHalfLocked(const HostTexture &d, const HostSurface &s, DepthImage &next) {
+  if (!ShadowPairsOn() || !s.depth || s.samples != plume::RenderSampleCount::COUNT_1 || s.width != s.height ||
+      (s.pair < 0 && d.pair_role != 2))
+    return false;
+  const auto fits = [&s](const DepthImage &i) {
+    return i.texture && i.host_width == s.scale.Size(s.width) && i.host_height == s.scale.Size(s.height) &&
+           i.format == s.format && i.samples == s.samples;
+  };
+  if (d.pair_role == 1)
+    return s.pair >= 0 && s.half == d.pair_half && fits(g_shadow_pairs[s.pair].half[s.half ^ 1]) &&
+           TakeHalfLocked(s.pair, s.half ^ 1, next);
+  for (uint32_t pass = 0; pass < 2; ++pass) {
+    for (uint32_t i = 0; i < g_shadow_pair_count && i < 4; ++i) {
+      ShadowPair &p = g_shadow_pairs[i];
+      if (!p.dead && p.whole && !p.out[0] && !p.out[1] && fits(p.half[g_shadow_first_half]))
+        return TakeHalfLocked(int8_t(i), g_shadow_first_half, next);
+    }
+    if (pass || !MakeShadowPairLocked(s))
+      break;
+  }
+  return false;
+}
+
+// The image 'd' keeps its content in, when it is one: its pair and half.
+bool ImageInPairLocked(const HostTexture &d, int8_t &pair, uint8_t &half) {
+  if (const HostSurface *s = d.handed_from) {
+    if (!s->depth || !s->texture || s->generation != d.handed_generation || s->writes != d.handed_writes)
+      return false;
+    pair = s->pair;
+    half = s->half;
+  } else if (d.held && d.held_current && !d.held->colour) {
+    pair = d.held->pair;
+    half = d.held->half;
+  } else {
+    return false;
+  }
+  return pair >= 0;
+}
+
+}  // namespace
+bool ShadowPairStaleLocked(const HostTexture &t) {
+  return g_shadow_pairs[t.pair].serial != t.shadow_serial;
+}
+
+void ShadowGatherCheckLocked(HostTexture &t);
+
+// perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_words_view): the 8_8_8_8 texture over the two cascades too. The words the
+// resolve would have drawn are depth << 8 | stencil, least significant byte first in RGBA (depth_words_ps.glsl): for a
+// 24_8 target held as D24S8, the image's own words. 0: off, else where the stencil lies.
+int ShadowWordsViewLocked() {
+  static const int on = IsDeko3D() ? REXCVAR_GET(fnxf_xiii_deko3d_shadow_words_view) : 0;
+  return RexAbFlipped(kRexAbShadowWordsView) ? 0 : on;
+}
+
+bool ShadowPairBindLocked(HostTexture &t, HostTexture &top, HostTexture &bottom, bool words) {
+  if (words && (!ShadowWordsViewLocked() || !fnxf_xiii::renut_gpu::DepthWordsStencilOn()))
+    return false;
+  if (!ShadowPairsOn() || !top.words || !bottom.words || top.width != bottom.width || top.height != bottom.height ||
+      top.width != t.width || t.dimension != TextureDimension::Tex2D || t.stacked || t.mip_levels != 1 ||
+      t.host_format != (words ? kDepthResolveWordsFormat : kDepthResolveFormat) || t.scale != top.scale || t.scale != bottom.scale || t.scale.drs)
+    return false;
+  // For the next frame's cascades: which is resolved first.
+  const bool top_first = top.resolve_order < bottom.resolve_order;
+  top.pair_role = top_first ? 1 : 2;
+  bottom.pair_role = top_first ? 2 : 1;
+  top.pair_half = 0;
+  bottom.pair_half = 1;
+  g_shadow_first_half = top_first ? 0 : 1;
+  int8_t a = -1, b = -1;
+  uint8_t ha = 0, hb = 0;
+  if (!ImageInPairLocked(top, a, ha) || !ImageInPairLocked(bottom, b, hb) || a != b || ha != 0 || hb != 1 ||
+      g_shadow_pairs[a].dead) {
+    ++g_shadow_pair_stats[1];
+    return false;
+  }
+  if (words) {
+    const auto unorm = [](const HostTexture &d) {
+      const u32 word = d.handed_from ? d.handed_from->format_word : d.held->format_word;
+      return GpuTextureFormat(word & 0x3F) != GpuTextureFormat::Fmt24_8_Float;
+    };
+    if (g_shadow_pairs[a].format != plume::RenderFormat::D24_UNORM_S8_UINT || !unorm(top) || !unorm(bottom))
+      return false;
+  }
+  for (HostTexture *d : {&top, &bottom}) {
+    if (d->handed_from)
+      TransitionSurfaceLocked(d->handed_from, plume::RenderTextureLayout::SHADER_READ);
+    else
+      TransitionDepthImageLocked(*d->held, plume::RenderTextureLayout::SHADER_READ);
+  }
+  t.pair = a;
+  t.shadow_serial = g_shadow_pairs[a].serial;
+  if (!words && REXCVAR_GET(fnxf_xiii_diag_shadow_words_verify))
+    ShadowGatherCheckLocked(t);
+  const uint64_t n = ++g_shadow_pair_stats[0];
+  if (n == 1 || n == 1000 || n % 20000 == 0)
+    RGPU_INFO("[shadow pairs] {} read in place, {} put together, {} pairs, {} halves given out", n, g_shadow_pair_stats[1],
+              g_shadow_pair_count, g_shadow_pair_stats[2]);
+  return true;
+}
+
+// perf/exact-cpu (2026-12-31, fnxf_xiii_diag_shadow_words_verify): shaders/deko3d/shadow_gather_check_ps.glsl over the shadow map, 65,536
+// places at a time.
+void ShadowGatherCheckLocked(HostTexture &t) {
+  auto &s = State();
+  static std::unique_ptr<plume::RenderTexture> image;
+  static std::unique_ptr<plume::RenderFramebuffer> framebuffer;
+  static std::unique_ptr<plume::RenderBuffer> read;
+  static uint32_t state = 0, seen = 0, seed = 0;
+  static uint64_t frame = 0, places = 0, wrong = 0, border = 0, told = 0, runs = 0;
+  constexpr uint32_t kSide = 256;
+  if (state) {
+    if (TextureFrameLocked() < frame + 8)
+      return;
+    state = 0;
+    if (const auto *a = static_cast<const uint8_t *>(read->map())) {
+      for (uint32_t i = 0; i < kSide * kSide; ++i, a += 4) {
+        ++places;
+        told += a[1] != 0;
+        wrong += a[0] != 0;
+        border += a[0] != 0 && a[2] != 0;
+      }
+      read->unmap();
+    }
+    if (++runs == 1 || runs % 10 == 0)
+      RGPU_INFO("[gather check] {} places, {} where the nine texels are not all one value: {} differ, {} of them at a texel's border",
+                places, told, wrong, border);
+    return;
+  }
+  if (!s.gather_check_pipeline || ++seen % 30)
+    return;
+  if (!image) {
+    image = s.device->createTexture(plume::RenderTextureDesc::ColorTarget(kSide, kSide, kDepthResolveWordsFormat));
+    read = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(kSide * kSide * 4));
+    if (!TextureCreated(image.get()) || !read)
+      return;
+    const plume::RenderTexture *targets[] = {image.get()};
+    framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+  }
+  const uint32_t source = ShadowPairSlotLocked(t, plume::RenderComponentMapping());
+  if (!framebuffer || source == UINT32_MAX)
+    return;
+  plume::RenderCommandList *cmd = s.command_list;
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(image.get(), plume::RenderTextureLayout::COLOR_WRITE));
+  cmd->setFramebuffer(framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(kSide), float(kSide)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(kSide), int32_t(kSide)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(s.gather_check_pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);
+  UtilityPush push{};
+  push.scale[0] = float(t.alloc_width);
+  push.scale[1] = float(t.alloc_height);
+  push.texture_index = source;
+  push.sampler_index = kPointClampSamplerSlot;
+  push.param0 = float(++seed % 4096);
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderTextureBarrier(image.get(), plume::RenderTextureLayout::COPY_SOURCE));
+  const plume::RenderBox box(0, 0, int32_t(kSide), int32_t(kSide));
+  cmd->copyTextureRegion(
+      plume::RenderTextureCopyLocation::PlacedFootprint(read.get(), kDepthResolveWordsFormat, kSide, kSide, 1, kSide),
+      plume::RenderTextureCopyLocation::Subresource(image.get(), 0, 0), 0, 0, 0, &box);
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  frame = TextureFrameLocked();
+  state = 1;
+}
+
+uint32_t ShadowPairSlotLocked(const HostTexture &t, const plume::RenderComponentMapping &mapping) {
+  ShadowPair &pair = g_shadow_pairs[t.pair];
+  if (t.host_format == kDepthResolveWordsFormat) {
+    plume::RenderComponentMapping m = mapping;
+    using W = plume::RenderSwizzle;
+    static constexpr W kPlace[4] = {W::R, W::G, W::B, W::A};
+    W *const out[4] = {&m.r, &m.g, &m.b, &m.a};
+    for (uint32_t c = 0; c < 4; ++c) {
+      if (*out[c] == W::IDENTITY)
+        *out[c] = kPlace[c];
+      if (REXCVAR_GET(fnxf_xiii_deko3d_shadow_words_view) == 2)
+        *out[c] = *out[c] == W::R ? W::A : *out[c] == W::G ? W::R : *out[c] == W::B ? W::G : *out[c] == W::A ? W::B : *out[c];
+    }
+    const uint32_t slot = DepthImageViewSlotLocked(pair.whole.get(), kDepthResolveWordsFormat, pair.words_views, m);
+    return slot == kInvalidDescriptor ? UINT32_MAX : slot;
+  }
+  const uint32_t slot = DepthImageViewSlotLocked(pair.whole.get(), pair.format, pair.views, mapping);
+  return slot == kInvalidDescriptor ? UINT32_MAX : slot;
+}
+
+// The whole drawn into the texture put together (a view that cannot be made; fnxf_xiii_diag_shadow_words_verify).
+bool ShadowPairDrawLocked(HostTexture &t) {
+  auto &s = State();
+  const uint32_t source = ShadowPairSlotLocked(t, plume::RenderComponentMapping());
+  plume::RenderPipeline *pipeline =
+      t.host_format == kDepthResolveWordsFormat ? s.words_copy_pipeline.get() : s.depth_float_pipeline.get();
+  if (source == UINT32_MAX || !pipeline)
+    return false;
+  if (!t.copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {t.texture.get()};
+    t.copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+  }
+  if (!t.copy_framebuffer)
+    return false;
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionTextureLocked(&t, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(t.copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(t.alloc_width), float(t.alloc_height)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(t.alloc_width), int32_t(t.alloc_height)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline);
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);
+  UtilityPush push{};
+  push.scale[0] = push.scale[1] = 1.0f;
+  push.texture_index = source;
+  push.sampler_index = kPointClampSamplerSlot;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  return true;
+}
+namespace {
+
 // The destination takes the target's image; the target takes the destination's previous one (or a new one).
 bool TakeImageLocked(HostTexture &d, HostSurface &s) {
+  if (DepthImage next; NextHalfLocked(d, s, next)) {
+    // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs): the target's next image comes from the pairs.
+    if (d.held)
+      GiveBackDepthImageLocked(*d.held);
+    d.held = std::make_shared<DepthImage>(std::move(next));
+  } else if (d.held && d.held->pair >= 0) {
+    ShadowPairChangedLocked(d.held->pair);  // the target draws into it next
+  }
   if (d.held && (d.held->host_width != s.scale.Size(s.width) || d.held->host_height != s.scale.Size(s.height) ||
                  d.held->format != s.format || d.held->samples != s.samples)) {
     RetireDepthImageLocked(*d.held);
@@ -12521,9 +13623,9 @@ void VsConstantLocked(const FloatConstants &c, u32 r, float out[4]) {
 // components by the declaration's swizzle (0 and 1 for the ones the element does not hold).
 bool DrawPositionLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                         const VertexDeclarationRecord &declaration, const u32 *shader_strides, u32 index,
-                        float out[4]) {
+                        float out[4], u32 usage = 0) {
   for (const GuestVertexElement &e : declaration.elements) {
-    if (e.Usage != 0 || e.UsageIndex != 0)  // D3DDECLUSAGE_POSITION
+    if (e.Usage != usage || e.UsageIndex != 0)  // D3DDECLUSAGE_POSITION; 5: D3DDECLUSAGE_TEXCOORD
       continue;
     const DeclType type = DeclType::Decode(u32(e.Type));
     const u32 words = type.format == 37 ? 2u : type.format == 57 ? 3u : type.format == 38 ? 4u : 0u;  // 32-bit floats
@@ -12556,37 +13658,18 @@ bool DrawPositionLocked(const GuestDevice &device, const DrawCall &call, const S
   return false;
 }
 
-// Whether the draw writes every pixel of its one colour target whatever the target held: 0 yes; else the test it
-// failed (1 targets or shaders, 2 blending or the write mask, 3 depth, stencil, alpha test or cull, 4 a kill in the
-// pixel shader, 5 not a 4-vertex quad, fan or strip, 6 the vertex shader is not a listed pass-through one, 7 viewport
-// or scissor, 8 the vertices are not a rectangle over the whole target).
-// fnxf_xiii (2026-11-17): FF XIII's passes are 4-vertex triangle fans and strips, some in screen space (the viewport
-// transform off: positions in pixels, ViewportState::screen_scale / screen_offset).
 ViewportState g_colour_last_vp;  // (diagnostic) the viewport of the last overwrite test that got that far
 
-int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
-                               const ShaderRecord *ps, const Targets &t,
-                               const VertexDeclarationRecord *declaration, const u32 *shader_strides,
-                               const FloatConstants &vs_constants) {
-  if (t.color_count != 1 || !t.colors[0] || !vs || !ps || !ps->entry || !declaration || t.stand_in ||
-      g_tiles.size() >= 2)
-    return 1;
-  const HostSurface *c = t.colors[0];
-  const d3d::Device &dev = device.dev();
-  const d3d::ControlPacket &cp = dev.m_ControlPacket;
-  if ((u32(cp.BlendControl0) & 0x1FFF1FFFu) != 0x00010001u || (u32(dev.m_ValuesPacket.ColorMask) & 0xFu) != 0xFu)
-    return 2;
-  const u32 color_control = cp.ColorControl;
-  if ((t.depth && (u32(cp.DepthControl) & 3u)) || ((color_control & 8u) && (color_control & 7u) != 7u) ||
-      ((color_control >> 4) & 1u) || (u32(cp.ModeControl) & 3u))
-    return 3;
-  if (ps->entry->shaderFlags & (kShaderFlagPixelKill | kShaderFlagPixelDepth))
-    return 4;
+// Tests 5 to 8 of ColourDrawOverwritesLocked: whether the draw covers every pixel of its targets (w x h host pixels); 0 yes.
+// 'pixels': where each vertex is, in host pixels from the top left (perf/exact-cpu, 2026-12-31).
+int DrawCoversTargetLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const Targets &t, float w,
+                           float h, const VertexDeclarationRecord &declaration, const u32 *shader_strides,
+                           const FloatConstants &vs_constants, float (*pixels)[2]) {
   const bool quad = call.primitive == kQuadList || call.primitive == kTriangleFan;  // triangles 0-1-2 and 0-2-3
   const bool strip = call.primitive == kTriangleStrip;                             // triangles 0-1-2 and 1-2-3
   if (!(quad || strip) || call.count != 4 || call.indexed || call.tessellation)
     return 5;
-  const int matrix = ColourPassThroughVs(vs->hash);
+  const int matrix = ColourPassThroughVs(vs.hash);
   if (matrix == -1)
     return 6;
   float m[4][4] = {};
@@ -12595,7 +13678,6 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
       VsConstantLocked(vs_constants, u32(matrix) + k, m[k]);
   const ViewportState vp = ComputeViewport(device, t);
   g_colour_last_vp = vp;
-  const float w = float(c->scale.Size(c->width)), h = float(c->scale.Size(c->height));
   // What is drawn is within the viewport and the scissor: both over every pixel centre (the left and top edges count).
   if (vp.viewport.x > 0.5f || vp.viewport.y > 0.5f || !(vp.viewport.x + vp.viewport.width > w - 0.5f) ||
       !(vp.viewport.y + vp.viewport.height > h - 0.5f) || vp.scissor.left > 0 || vp.scissor.top > 0 ||
@@ -12609,7 +13691,7 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
   float px[4], py[4];
   for (u32 v = 0; v < 4; ++v) {
     float p[4];
-    if (!DrawPositionLocked(device, call, *vs, *declaration, shader_strides, call.start_vertex + v, p))
+    if (!DrawPositionLocked(device, call, vs, declaration, shader_strides, call.start_vertex + v, p))
       return 8;
     if (matrix >= 0) {
       float q[4];
@@ -12637,6 +13719,10 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
       return 8;
     id[v] = (px[v] == x_hi ? 1u : 0u) | (py[v] == y_hi ? 2u : 0u);
     corners |= 1u << id[v];
+    if (pixels) {
+      pixels[v][0] = screen ? px[v] : vp.viewport.x + (px[v] + 1.0f) * 0.5f * vp.viewport.width;
+      pixels[v][1] = screen ? py[v] : vp.viewport.y + (1.0f - py[v]) * 0.5f * vp.viewport.height;
+    }
   }
   if (corners != 0xFu || (quad ? (id[0] ^ id[2]) : (id[1] ^ id[2])) != 3u)
     return 8;
@@ -12658,6 +13744,192 @@ int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, 
       return 8;
   }
   return 0;
+}
+
+// Whether the draw writes every pixel of its one colour target whatever the target held: 0 yes; else the test it
+// failed (1 targets or shaders, 2 blending or the write mask, 3 depth, stencil, alpha test or cull, 4 a kill in the
+// pixel shader, 5 not a 4-vertex quad, fan or strip, 6 the vertex shader is not a listed pass-through one, 7 viewport
+// or scissor, 8 the vertices are not a rectangle over the whole target).
+// fnxf_xiii (2026-11-17): FF XIII's passes are 4-vertex triangle fans and strips, some in screen space (the viewport
+// transform off: positions in pixels, ViewportState::screen_scale / screen_offset).
+int ColourDrawOverwritesLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord *vs,
+                               const ShaderRecord *ps, const Targets &t,
+                               const VertexDeclarationRecord *declaration, const u32 *shader_strides,
+                               const FloatConstants &vs_constants) {
+  if (t.color_count != 1 || !t.colors[0] || !vs || !ps || !ps->entry || !declaration || t.stand_in ||
+      g_tiles.size() >= 2)
+    return 1;
+  const HostSurface *c = t.colors[0];
+  const d3d::Device &dev = device.dev();
+  const d3d::ControlPacket &cp = dev.m_ControlPacket;
+  if ((u32(cp.BlendControl0) & 0x1FFF1FFFu) != 0x00010001u || (u32(dev.m_ValuesPacket.ColorMask) & 0xFu) != 0xFu)
+    return 2;
+  const u32 color_control = cp.ColorControl;
+  if ((t.depth && (u32(cp.DepthControl) & 3u)) || ((color_control & 8u) && (color_control & 7u) != 7u) ||
+      ((color_control >> 4) & 1u) || (u32(cp.ModeControl) & 3u))
+    return 3;
+  if (ps->entry->shaderFlags & (kShaderFlagPixelKill | kShaderFlagPixelDepth))
+    return 4;
+  return DrawCoversTargetLocked(device, call, *vs, t, float(c->scale.Size(c->width)), float(c->scale.Size(c->height)),
+                                *declaration, shader_strides, vs_constants, nullptr);
+}
+
+// perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_restore_skip)
+// The game resolves its scene's depth, sample by sample, draws the depth as a float into a target over the same EDRAM, and
+// then puts the depth back with two full-screen draws, one a sample (pixel shader EC4C50672C27D4E7: the texel as the
+// pixel's depth, no colour). On the console the EDRAM was overwritten; here the depth target is an image of its own that
+// nothing has written since the resolve, so each draw writes the values that are already there: a 24-bit depth read as a
+// 32-bit float and rounded back is the same 24 bits (sdk/tests/depth_restore_test.cpp, all of them). 0 when that holds for
+// this draw; else the test that failed.
+int DepthRestoreTestLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const Targets &t,
+                           const VertexDeclarationRecord *declaration, const u32 *shader_strides,
+                           const FloatConstants &vs_constants) {
+  HostSurface *s = t.depth;
+  const d3d::Device &dev = device.dev();
+  const d3d::ControlPacket &cp = dev.m_ControlPacket;
+  if (!declaration || t.stand_in || g_tiles.size() >= 2 || !s->texture || DrsOn())
+    return 1;
+  // Nothing but depth written: no colour, no stencil (off, or its write mask 0), no alpha test or coverage.
+  const u32 dc = u32(cp.DepthControl), colour = u32(cp.ColorControl);
+  if (t.color_count && (u32(dev.m_ValuesPacket.ColorMask) & ((1u << (4 * t.color_count)) - 1u)))
+    return 2;
+  if ((dc & 1u) && ((u32(dev.m_ValuesPacket.StencilRefMask) >> 16) & 0xFFu))
+    return 3;
+  if (((colour & 8u) && (colour & 7u) != 7u) || ((colour >> 4) & 1u))
+    return 4;
+  // The texture: a resolve of the whole target, from the image as it is now.
+  const u32 va = device.U32(d3d::kDeviceOffsetTextures);
+  const HostTexture *d = va ? FindHostTextureLocked(va) : nullptr;
+  if (!d || d->last_source_generation != s->generation || d->last_source_writes != s->writes || !d->resolve_signature)
+    return 5;
+  if (d->last_src[0] || d->last_src[1] || d->last_src[2] != int32_t(s->width) || d->last_src[3] != int32_t(s->height) ||
+      d->last_dest_x || d->last_dest_y || d->width != s->width || d->height != s->height || d->mip_levels != 1 ||
+      d->extra_levels || d->stacked)
+    return 6;
+  // Each sample from its own resolve.
+  const u32 aa = device.U32(kDeviceOffsetSampleMask) & 0xFFFFu, all = (1u << u32(s->samples)) - 1u;
+  if (u32(s->samples) != GuestSampleCount(s->info_word) || u32(s->samples) > 4 ||
+      ((aa | aa >> 4 | aa >> 8 | aa >> 12) & all) != (1u << d->last_sample))
+    return 7;
+  // Each pixel from its own texel, point sampled.
+  const TextureFetch fetch = DeviceTextureFetch(dev, 0);
+  if (fetch.MagFilter() != TextureFilter::Point || fetch.MinFilter() != TextureFilter::Point || ((fetch.Swizzle() & 7u) != 0))
+    return 8;
+  const float w = float(s->scale.Size(s->width)), h = float(s->scale.Size(s->height));
+  float pixels[4][2];
+  if (const int why = DrawCoversTargetLocked(device, call, vs, t, w, h, *declaration, shader_strides, vs_constants, pixels))
+    return 10 + why;
+  for (u32 v = 0; v < 4; ++v) {
+    float uv[4];
+    if (!DrawPositionLocked(device, call, vs, *declaration, shader_strides, call.start_vertex + v, uv, 5))
+      return 9;
+    if (!(std::fabs(uv[0] * w - pixels[v][0]) < 0.499f) || !(std::fabs(uv[1] * h - pixels[v][1]) < 0.499f)) {
+      static uint32_t logged = 0;
+      if (logged++ < 4)
+        RGPU_INFO("[depth restore] vertex {} at {} {}, texel {} {}", v, pixels[v][0], pixels[v][1], uv[0] * w, uv[1] * h);
+      return 10;
+    }
+  }
+  const ViewportState vp = ComputeViewport(device, t);
+  if (vp.viewport.minDepth != 0.0f || vp.viewport.maxDepth != 1.0f)
+    return 11;
+  return 0;
+}
+
+// perf/exact-cpu (2026-12-31, fnxf_xiii_diag_shadow_words_verify): one such draw in 61 is drawn after all; the depth it restored is then
+// resolved again into the texture it came from, and that texture's content before and after is compared, bit for bit.
+struct TwoReads {
+  std::unique_ptr<plume::RenderBuffer> before, after;
+  uint32_t w = 0, h = 0, texels = 0;
+  uint64_t frame = 0;
+
+  bool Make(uint32_t width, uint32_t height) {
+    w = width, h = height, texels = (w + 63) & ~63u;
+    const auto desc = plume::RenderBufferDesc::ReadbackBuffer(uint64_t(texels) * h * 4);
+    before = State().device->createBuffer(desc);
+    after = State().device->createBuffer(desc);
+    return before && after;
+  }
+  void Read(plume::RenderTexture *from, plume::RenderFormat format, plume::RenderBuffer *to) const {
+    const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
+    State().command_list->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(to, format, w, h, 1, texels),
+                                            plume::RenderTextureCopyLocation::Subresource(from, 0, 0), 0, 0, 0, &box);
+  }
+};
+TwoReads g_restore_reads;
+HostTexture *g_restore_texture = nullptr;
+HostSurface *g_restore_surface = nullptr;
+
+bool DepthRestoreCheckStartLocked(const GuestDevice &device, HostSurface *s) {
+  static uint32_t seen = 0;
+  if (g_restore_check_state || ++seen % 61)
+    return false;
+  g_restore_texture = FindHostTextureLocked(device.U32(d3d::kDeviceOffsetTextures));
+  g_restore_surface = s;
+  g_restore_check_state = g_restore_texture ? 1 : 0;
+  return g_restore_check_state != 0;
+}
+
+void DepthRestoreCheckLocked() {
+  TwoReads &r = g_restore_reads;
+  if (g_restore_check_state == 1) {  // the draw after the one drawn
+    HostTexture &d = *g_restore_texture;
+    g_restore_check_state = 0;
+    if (!d.texture || d.handed_from || d.held_current || !r.Make(d.scale.Size(d.width), d.scale.Size(d.height)))
+      return;
+    TransitionTextureLocked(&d, plume::RenderTextureLayout::COPY_SOURCE);
+    r.Read(d.texture.get(), d.host_format, r.before.get());
+    const ClearRect src{d.last_src[0], d.last_src[1], d.last_src[2], d.last_src[3]};
+    const bool ok = ResolveDepth(g_restore_surface, &d, src, d.last_dest_x, d.last_dest_y, false, d.last_sample);
+    TransitionTextureLocked(&d, plume::RenderTextureLayout::COPY_SOURCE);
+    r.Read(d.texture.get(), d.host_format, r.after.get());
+    TransitionTextureLocked(&d, plume::RenderTextureLayout::SHADER_READ);
+    g_bound.framebuffer = nullptr;
+    g_bound.pipeline = nullptr;
+    g_bound.layout = false;
+    g_bound.viewport_set = false;
+    r.frame = TextureFrameLocked();
+    g_restore_check_state = ok ? 2 : 0;
+    return;
+  }
+  if (TextureFrameLocked() < r.frame + 8)
+    return;
+  g_restore_check_state = 0;
+  static uint64_t compared = 0, wrong = 0, pixels = 0, set = 0;
+  const auto *a = static_cast<const uint8_t *>(r.before->map());
+  const auto *b = static_cast<const uint8_t *>(r.after->map());
+  for (uint32_t y = 0; a && b && y < r.h; ++y)
+    for (uint32_t x = 0; x < r.w; ++x) {
+      uint32_t p, q, first;
+      std::memcpy(&p, a + (size_t(y) * r.texels + x) * 4, 4);
+      std::memcpy(&q, b + (size_t(y) * r.texels + x) * 4, 4);
+      std::memcpy(&first, a, 4);
+      ++pixels;
+      wrong += p != q;
+      set += p != first;
+    }
+  if (a)
+    r.before->unmap();
+  if (b)
+    r.after->unmap();
+  if (++compared == 1 || compared % 10 == 0)
+    RGPU_INFO("[restore check] {} restores compared: {} pixels, {} differ, {} not the first pixel's depth", compared, pixels, wrong,
+              set);
+}
+
+bool DepthRestoreNothingLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const Targets &t,
+                               const VertexDeclarationRecord *declaration, const u32 *shader_strides,
+                               const FloatConstants &vs_constants) {
+  static const bool on = IsDeko3D() && REXCVAR_GET(fnxf_xiii_deko3d_depth_restore_skip);
+  if (!on || RexAbFlipped(kRexAbDepthRestore))
+    return false;
+  const int why = DepthRestoreTestLocked(device, call, vs, t, declaration, shader_strides, vs_constants);
+  static uint64_t counts[20];
+  const uint64_t n = ++counts[why < 20 ? why : 19];
+  if (n == 1 || n == 1000 || n % 50000 == 0)
+    RGPU_INFO("[depth restore] {} left out; {}: {} draws", counts[0], why ? fmt::format("test {} failed", why) : "all tests passed",
+              n);
+  return why == 0 && !(REXCVAR_GET(fnxf_xiii_diag_shadow_words_verify) && DepthRestoreCheckStartLocked(device, t.depth));
 }
 
 // Before the draw's textures are bound: its colour targets whose content a destination holds. An overwriting draw
@@ -12832,6 +14104,123 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   g_bound.pipeline = nullptr;
   g_bound.layout = false;
   g_bound.viewport_set = false;
+  return true;
+}
+
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs): the game copies its 2x scene as two textures, sample 0 then
+// sample 1, by two resolves with nothing between them. Where the second is known when the first runs
+// (ResolveFollowedLocked: both in one item of the render thread, so nothing runs between them), the first draws nothing and
+// is held; the second draws both (resolve_pair_ps, two targets). Anything about the second that does not fit has the first
+// drawn alone before it. The source is only read by both: neither clears it (QueueResolve).
+struct HeldResolve {
+  HostTexture *dest = nullptr;  // null: none held
+  uint64_t surface_generation = 0;
+  plume::RenderRect rect;
+  uint32_t host_x = 0, host_y = 0;
+} g_held_resolve;
+
+constexpr uint32_t kResolvePairKey = 0x20000u;  // resolve_copy_pipelines' key: format | this
+
+void DrawHeldResolveAloneLocked() {
+  HostTexture *dest = std::exchange(g_held_resolve.dest, nullptr);
+  if (!dest)
+    return;
+  HostSurface *surface = SurfaceByGenerationLocked(g_held_resolve.surface_generation);
+  if (surface && surface->texture)
+    DrawResolveCopy(surface, dest, g_held_resolve.rect, g_held_resolve.host_x, g_held_resolve.host_y, 0);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+  fnxf_xiii::renut_gpu::CountResolvePair(1);
+}
+
+// The first of the two: true when held. Only what DrawResolveCopy has already done once (its pipeline and the destination's
+// framebuffer are made), so that drawing it alone later cannot fail where it would not have now.
+bool HoldResolveLocked(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x, uint32_t host_y) {
+  auto &s = State();
+  if (!fnxf_xiii::renut_gpu::ResolvePairsOn() || !s.resolve_pair_ps || surface->samples != plume::RenderSampleCount::COUNT_2 ||
+      dest->extra_levels || !dest->copy_framebuffer || dest->host_format != surface->format)
+    return false;
+  const auto single = s.resolve_copy_pipelines.find(uint32_t(surface->format) | 0x10000u);
+  if (single == s.resolve_copy_pipelines.end() || !single->second || SurfaceSampleSlotLocked(surface) == kInvalidDescriptor)
+    return false;
+  if (!ResolveFollowedLocked()) {
+    fnxf_xiii::renut_gpu::CountResolvePair(2);
+    return false;
+  }
+  g_held_resolve = {dest, surface->generation, rect, host_x, host_y};
+  return true;
+}
+
+// The second: true when both are drawn. Else the first is drawn alone here and the second is the caller's.
+bool DrawHeldResolvePairLocked(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
+                               uint32_t host_y, int32_t sample) {
+  HostTexture *const first = g_held_resolve.dest;
+  if (!first)
+    return false;
+  auto &s = State();
+  const HeldResolve &h = g_held_resolve;
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  bool fits = sample == 1 && surface->generation == h.surface_generation && dest != first && dest->texture &&
+              dest->render_target && dest->host_format == first->host_format && dest->host_format == surface->format &&
+              dest->dimension == TextureDimension::Tex2D && !dest->stacked && !dest->extra_levels &&
+              dest->alloc_width == first->alloc_width && dest->alloc_height == first->alloc_height &&
+              h.host_x == host_x && h.host_y == host_y && h.rect.left == rect.left && h.rect.top == rect.top &&
+              h.rect.right == rect.right && h.rect.bottom == rect.bottom && source_slot != kInvalidDescriptor;
+  auto &pipeline = s.resolve_copy_pipelines[uint32_t(surface->format) | kResolvePairKey];
+  if (fits && !pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.resolve_pair_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 2;
+    for (int i = 0; i < 2; ++i) {
+      desc.renderTargetFormat[i] = surface->format;
+      desc.renderTargetBlend[i] = plume::RenderBlendDesc::Copy();
+    }
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(desc);
+    if (pipeline)
+      pipeline->setName("renut resolve pair");
+  }
+  if (fits && pipeline && (!first->pair_framebuffer || first->pair_serial != dest->serial)) {
+    Video::RetireLocked(std::move(first->pair_framebuffer));
+    const plume::RenderTexture *targets[] = {first->texture.get(), dest->texture.get()};
+    first->pair_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 2));
+    first->pair_serial = dest->serial;
+  }
+  if (!fits || !pipeline || !first->pair_framebuffer) {
+    DrawHeldResolveAloneLocked();
+    return false;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(first, plume::RenderTextureLayout::COLOR_WRITE);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(first->pair_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
+                                     int32_t(host_y) + (rect.bottom - rect.top)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = 2.0f;
+  push.scale[1] = 1.0f;
+  push.translate[0] = float(rect.left - int32_t(host_x));
+  push.translate[1] = float(rect.top - int32_t(host_y));
+  push.texture_index = source_slot;
+  push.sampler_index = kPointClampSamplerSlot;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  TransitionTextureLocked(first, plume::RenderTextureLayout::SHADER_READ);
+  g_held_resolve.dest = nullptr;
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  fnxf_xiii::renut_gpu::CountResolvePair(0);
   return true;
 }
 
@@ -13018,6 +14407,17 @@ void EnsureDepthWordsLocked(HostTexture &dest) {
   dest.words_wanted = true;
   if (dest.words_current)
     return;
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs): the words alone, by the same arithmetic; the depth stays where it is.
+  if ((dest.handed_from || dest.held_current) && dest.words && ShadowPairsOn()) {
+    dest.words->composite_target = true;
+    if (DrawDepthIntoLocked(dest, *dest.words, 0, true)) {
+      TransitionTextureLocked(dest.words.get(), plume::RenderTextureLayout::SHADER_READ);
+      dest.words_current = true;
+      dest.handed_words = false;
+      fnxf_xiii::renut_gpu::CountLazyWords(1);
+      return;
+    }
+  }
   // fnxf_xiii (2026-10-19, fnxf_xiii_deko3d_depth_handover): left in a target's image: drawn now, with the words.
   if (dest.handed_from || dest.held_current) {
     fnxf_xiii::renut_gpu::CountLazyWords(MaterialiseLocked(dest, true) ? 1 : 2);
@@ -13036,6 +14436,98 @@ void EnsureDepthWordsLocked(HostTexture &dest) {
   fnxf_xiii::renut_gpu::CountLazyWords(2);
 }
 
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct)
+// The game reads its two 1024x1024 shadow cascades as one 1024x2048 texture, twice: as 24_8 (the depth) and as 8_8_8_8 (its
+// words). Each cascade was drawn into two textures (the depth as a float, and its words), then both were copied into the
+// two textures put together (CopyCompositeLocked): 28 bytes read or written a pixel. Here the depth, then the words, are
+// drawn where they are read, by the same arithmetic from the same image (resolve_copy_ps, shaders/deko3d/
+// depth_words_ps.glsl), so the textures hold the same bytes: 16 bytes a pixel. Only while the resolve is still in its
+// target's image (the depth hand-over: a whole single-sampled target); otherwise as before.
+bool DrawDepthIntoLocked(HostTexture &d, HostTexture &t, uint32_t row, bool words) {
+  auto &s = State();
+  plume::RenderPipeline *pipeline = words ? s.depth_words_pipeline.get() : s.depth_float_pipeline.get();
+  if (!fnxf_xiii::renut_gpu::ShadowWordsDirectOn() || !pipeline || !t.composite_target || !t.texture || !d.words ||
+      t.host_format != (words ? kDepthResolveWordsFormat : kDepthResolveFormat) ||
+      t.dimension != TextureDimension::Tex2D || t.stacked || t.mip_levels != 1 || t.scale != d.scale || t.scale.drs || HoldsColour(d))
+    return false;
+  HostSurface image;
+  HostSurface *surface = d.handed_from;
+  const bool held = !surface && d.held && d.held_current;
+  if (surface) {
+    if (!surface->texture || surface->generation != d.handed_generation || surface->writes != d.handed_writes)
+      return false;
+  } else if (held) {
+    // The taken image as the target it was taken from, as MaterialiseLocked has it.
+    image.width = d.width;
+    image.height = d.height;
+    image.scale = d.scale;
+    image.depth = true;
+    image.format = d.held->format;
+    image.samples = d.held->samples;
+    image.format_word = d.held->format_word;
+    SwapDepthImageLocked(image, *d.held);
+    surface = &image;
+  } else {
+    return false;
+  }
+  const RenderScale scale = d.scale;
+  const uint32_t top = u32(scale.Coord(int32_t(row)));
+  const uint32_t w = scale.Size(d.width), h = scale.Size(d.height);
+  const uint32_t source_slot =
+      surface->samples == plume::RenderSampleCount::COUNT_1 && w <= t.alloc_width && top + h <= t.alloc_height
+          ? SurfaceSampleSlotLocked(surface)
+          : kInvalidDescriptor;
+  if (source_slot != kInvalidDescriptor && !t.copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {t.texture.get()};
+    t.copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+  }
+  const bool ok = source_slot != kInvalidDescriptor && t.copy_framebuffer;
+  if (ok) {
+    plume::RenderCommandList *cmd = s.command_list;
+    static const uint32_t labels[2] = {gpu_profile::Label("shadow cascade in place (depth)"),
+                                       gpu_profile::Label("shadow cascade in place (words)")};
+    gpu_profile::Mark(s, labels[words]);
+    TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+    TransitionTextureLocked(&t, plume::RenderTextureLayout::COLOR_WRITE);
+    cmd->setFramebuffer(t.copy_framebuffer.get());
+    cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(t.alloc_width), float(t.alloc_height)));
+    cmd->setScissors(plume::RenderRect(0, int32_t(top), int32_t(w), int32_t(top + h)));
+    cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+    cmd->setPipeline(pipeline);
+    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+    cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+    cmd->setGraphicsDescriptorSet(s.texture_set.get(), 2);
+    // ResolveDepth's constants, for a whole single-sampled target drawn 'top' rows down.
+    UtilityPush push{};
+    push.scale[0] = 1.0f;
+    push.scale[1] = 1.0f;
+    push.translate[0] = 0.0f;
+    push.translate[1] = -float(top);
+    push.texture_index = source_slot;
+    push.sampler_index = kPointClampSamplerSlot;
+    if (words && fnxf_xiii::renut_gpu::DepthWordsStencilOn()) {
+      if (const uint32_t stencil_slot = SurfaceStencilSlotLocked(surface); stencil_slot != kInvalidDescriptor) {
+        push.sampler_index = stencil_slot;
+        push.param1 = 1.0f;
+      }
+    }
+    push.param0 = GpuTextureFormat(surface->format_word & 0x3F) == GpuTextureFormat::Fmt24_8_Float ? 1.0f : 0.0f;
+    cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    cmd->drawInstanced(3, 1, 0, 0);
+    // The draw path binds its own layout, pipeline, targets and viewport again.
+    g_bound.framebuffer = nullptr;
+    g_bound.pipeline = nullptr;
+    g_bound.layout = false;
+    g_bound.viewport_set = false;
+    if (words)
+      d.words_wanted = true;  // read this way: EnsureDepthWordsLocked's note
+    fnxf_xiii::renut_gpu::CountShadowWordsDirect();
+  }
+  if (held)
+    SwapDepthImageLocked(image, *d.held);
+  return ok;
+}
+
 // fnxf_xiii (2026-10-19, fnxf_xiii_deko3d_depth_handover): see "Depth hand-over".
 uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMapping &mapping, BindEffects *fx) {
   if (HostSurface *source = d.handed_from) {
@@ -13045,7 +14537,9 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
       return UINT32_MAX;
     }
     // Not the image of a target of the draw: its resolve is drawn after all.
-    if (g_handover_targets && g_handover_targets->depth == source) {
+    // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_later): nor a 2x depth image, of which this is one sample.
+    if ((g_handover_targets && g_handover_targets->depth == source) ||
+        (source->depth && source->samples != plume::RenderSampleCount::COUNT_1)) {
       MaterialiseLocked(d, false);
       return UINT32_MAX;
     }
@@ -13078,7 +14572,9 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
   if (!d.held || !d.held_current)
     return UINT32_MAX;
   DepthImage &image = *d.held;
-  const uint32_t slot = DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping);
+  const uint32_t slot = !image.colour && image.samples != plume::RenderSampleCount::COUNT_1
+                            ? kInvalidDescriptor  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_depth_later)
+                            : DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping);
   if (slot == kInvalidDescriptor) {
     MaterialiseLocked(d, false);
     return UINT32_MAX;
@@ -13100,11 +14596,17 @@ int DepthHandOverMaterialiseLocked(HostTexture &d) {
   return MaterialiseLocked(d, false) ? (held ? 2 : 1) : (held ? 4 : 3);
 }
 
+void ForgetHeldResolveLocked(const HostTexture &dest) {  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs)
+  if (g_held_resolve.dest == &dest)
+    g_held_resolve.dest = nullptr;
+}
+void FlushHeldResolveLocked() { DrawHeldResolveAloneLocked(); }
+
 void DepthHandOverForgetLocked(HostTexture &d) {
   UnhandLocked(d);
   d.held_current = false;
   if (d.held) {
-    RetireDepthImageLocked(*d.held);
+    GiveBackDepthImageLocked(*d.held);  // perf/exact-cpu (2026-12-31): RetireDepthImageLocked, but for a half of a pair
     d.held.reset();
   }
 }
@@ -13162,7 +14664,16 @@ static uint64_t ResolveSignature(const HostSurface *surface, const ClearRect &sr
   return h ? h : 1;
 }
 
-void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *source_rect,
+u32 ResolveSourceVa(const u8 *device_state, u32 flags) {
+  const GuestDevice device(device_state);
+  if (!device.valid())
+    return 0;
+  const u32 source = flags & 7;
+  return source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
+                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
+}
+
+void ResolveStateLocked(u32 source_va, u32 flags, const ClearRect *source_rect,
                         u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
                         i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
                         const float clear_color[4], float clear_depth, u32 clear_stencil) {
@@ -13173,10 +14684,6 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   if (!Video::EnsureCommandListLocked())
     return;
   SyncBound(s);
-  const GuestDevice device(device_state);
-  if (!device.valid())
-    return;
-
   const u32 source = flags & 7;
   // fnxf_xiii: Resolve flags bits 4-6 (RB_COPY_CONTROL's sample select as D3D sets it): 1-4 one sample (0-3), 5 samples
   // 0+1, 6 samples 2+3, 7 all (the game's Resolve makes 0 the surface's: 1 for 1x, 5 for 2x, 7 for 4x). A colour resolve
@@ -13190,8 +14697,6 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const int32_t colour_sample =
       fragments >= 1 && fragments <= 4 && !REXCVAR_GET(fnxf_xiii_diag_ms_average) ? int32_t(remap(fragments - 1)) : -1;
   const uint32_t depth_sample = remap(fragments >= 1 && fragments <= 4 ? fragments - 1 : fragments == 6 ? 2u : 0u);
-  const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
-                                    : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = GetHostSurfaceLocked(source_va);
   // gpu_profile: by the surface resolved (fnxf_xiii 2026-10-25; was one "resolves" for all).
   static const uint32_t kProfileLabel = gpu_profile::Label("resolves");
@@ -13308,10 +14813,10 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         }
         if (fnxf_xiii::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           fnxf_xiii::renut_gpu::CountSkippedResolve(true);
-        } else if (HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
-                   ResolveDepth(surface, dest, src, dest_x, dest_y, words, depth_sample)) {
+        } else if (const bool handed = HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words);
+                   handed || ResolveDepth(surface, dest, src, dest_x, dest_y, words, depth_sample)) {
           dest->resolve_signature = sig;
-          dest->words_current = words;
+          dest->words_current = words && !handed;  // perf/exact-cpu (2026-12-29): left in the image: drawn when read
           // fnxf_xiii (2026-11-07, dynamic resolution): the level it is drawn at (its bindings' code).
           if (const uint32_t code = dest->scale.drs ? DrsCode() : 0u; code != dest->drs_code) {
             dest->drs_code = code;
@@ -13389,8 +14894,17 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover): left in the target's image when it can be.
         const bool colour_handed =
             ColourHandOverResolveLocked(surface, dest, rect, host_x, host_y, dest_level == 0 && slice == 0 && z == 0);
+        bool held = false;  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs)
+        if (g_held_resolve.dest && (colour_handed || !multisampled || colour_sample != 1 || dest_level || slice || z))
+          DrawHeldResolveAloneLocked();
         if (colour_handed) {
           // Nothing drawn: binds of the destination sample the target's image.
+        } else if (multisampled && colour_sample == 1 && g_held_resolve.dest &&
+                   DrawHeldResolvePairLocked(surface, dest, rect, host_x, host_y, colour_sample)) {
+          // Drawn with the resolve before it.
+        } else if (multisampled && colour_sample == 0 && !(flags & 0x300) && !dest_level && !slice && !z &&
+                   HoldResolveLocked(surface, dest, rect, host_x, host_y)) {
+          held = true;  // drawn by the next resolve
         } else if (multisampled && dest->extra_levels && IsVulkan()) {
           // A destination with host levels takes it through a single-level
           // target (ResolveStagingLocked): plume's Vulkan resolve writes every
@@ -13431,7 +14945,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
               plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), host_x,
               host_y, z, &box);
         }
-        TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+        if (!held)
+          TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
         if (dest->extra_levels) {
           UpdateResolveMipsLocked(dest, dest_rect);
           // The draw path binds its own layout, pipeline and viewport again.

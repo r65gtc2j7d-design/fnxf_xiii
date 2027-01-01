@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -307,6 +308,16 @@ class XmaContext {
   size_t xma_frame_dirty_ = 1 + 4096;
   // Conversion buffer for up to 2-channel frame
   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
+
+  // perf/exact-cpu (2026-12-29, audio_xma_cache): where the sound is among the frames kept (0: unknown), the format it is
+  // decoded with (0: the next frame starts a sound), and the last frames handed out that the decoder has not seen.
+  bool FrameFromCache(uint32_t sample_rate, uint32_t channels);
+  void CatchUpDecoder();
+  void AddFrameToCache(bool decoded, uint32_t channels);
+  uint64_t cache_at_ = 0;
+  uint32_t cache_format_ = 0;
+  uint32_t cache_behind_ = 0;
+  std::array<std::vector<uint8_t>, 2> cache_unseen_;
 
   // Output buffer tracking
   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;

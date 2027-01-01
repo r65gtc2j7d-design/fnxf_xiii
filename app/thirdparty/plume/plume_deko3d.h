@@ -86,6 +86,8 @@ namespace plume {
     // fnxf_xiii (2026-10-23): the list's GPU writes so far out of the GPU's L2 cache into memory (a full barrier with
     // the L2 flushed), for an image something outside the GPU reads without a present (the display).
     void Deko3DFlushToMemory(RenderCommandList *list);
+    // perf/exact-cpu (2026-12-31): see Deko3DTexture's constructor; null when the two layouts do not fit.
+    std::unique_ptr<RenderTexture> Deko3DCreateHalf(RenderDevice *device, RenderTexture *whole, const RenderTextureDesc &desc, uint32_t half);
     // fnxf_xiii (2026-10-28): the memory blocks that took 2 ms or more to make since the last call, as one line.
     std::string Deko3DTakeSlowBlocks();
     // fnxf_xiii (2026-10-28): the buffer arena's MB in use and in all, and how many blocks went to the heap instead.
@@ -109,6 +111,8 @@ namespace plume {
     };
     // fnxf_xiii (2026-10-19, render-thread proposal 13): read inline (no call per draw).
     extern Deko3DStats g_deko3dStats;
+    // perf/exact-cpu (2026-12-31, fnxf_xiii_diag_gpu_counter): what the queries report. 0: the time; else this DkCounter, 100 "ns" for one.
+    inline uint32_t g_deko3dQueryCounter = 0;
     inline Deko3DStats &GetDeko3DStats() { return g_deko3dStats; }
 
     // Where the back end's messages go (stderr until set: the application's log, so they reach it on the console and in
@@ -161,11 +165,14 @@ namespace plume {
         bool ownsMemory = true;
         bool valid = false;
 
-        Deko3DTexture(Deko3DDevice *device, const RenderTextureDesc &desc);
+        // perf/exact-cpu (2026-12-31): with 'whole', the texture is the upper or lower half of that one's memory (an image twice
+        // as high with the same layout: its first rows' bytes come first); it owns nothing.
+        Deko3DTexture(Deko3DDevice *device, const RenderTextureDesc &desc, const Deko3DTexture *whole = nullptr, uint32_t half = 0);
         Deko3DTexture(Deko3DDevice *device) : device(device) {} // swapchain images
         ~Deko3DTexture() override;
         std::unique_ptr<RenderTextureView> createTextureView(const RenderTextureViewDesc &desc) const override;
         void setName(const std::string &name) override;
+        bool compressedMsDepth = false;  // perf/exact-cpu (2026-12-29): to be written out before it is read (msCompression 4)
         // The view of the whole texture as plume's default (no view given).
         DkImageView defaultView() const;
     };
@@ -408,6 +415,9 @@ namespace plume {
         // fnxf_xiii (2026-11-06, Deko3DSetExtraWriteMask): colour targets written past the pipeline's own (a 4-bit mask
         // per target at 4 * target, the pipeline's targets' bits ignored): the renderer's motion vector target.
         uint32_t extraWriteMask = 0;
+        // perf/exact-cpu (2026-12-31): colour target 1, past a one-target pipeline's own, gets zeros whatever its shader writes.
+        bool extraZero = false;
+        void setExtraZero(bool zero);
         const Deko3DPipelineLayout *graphicsLayout = nullptr, *computeLayout = nullptr;
         DkGpuAddr boundImageSet = 0, boundSamplerSet = 0;
         uint32_t boundImageCount = 0, boundSamplerCount = 0;
@@ -556,6 +566,7 @@ namespace plume {
         std::vector<std::unique_ptr<Deko3DTexture>> textures;
         std::vector<DkMemBlock> blocks;
         uint32_t width = 0, height = 0;
+        uint32_t wantCount = 0, madeCount = 0;   // perf/exact-cpu (2026-12-31): Deko3DSetSwapChainImages; 0: the description's
         uint32_t wantWidth = 0, wantHeight = 0;  // fnxf_xiii (2026-11-07): Deko3DSetSwapChainSize; 0: the window's
         bool vsync = true;
         uint32_t interval = 1;  // fnxf_xiii (2026-10-25): setSwapInterval; vsync off = 0
@@ -793,7 +804,9 @@ namespace plume {
     // fnxf_xiii (2026-11-06, the renderer's motion vectors for FSR 3): the colour targets the next draws write beyond the
     // bound pipeline's own targets, a 4-bit write mask per target at bit 4 * target (0: none, as the pipelines have them;
     // their blending stays off). For the scene's draws that write a target the game knows nothing of.
-    bool Deko3DSetExtraWriteMask(RenderCommandList *commandList, uint32_t mask);
+    // perf/exact-cpu (2026-12-31): 'zero': colour target 1 gets zeros where the draws write, from pixel shaders that write one
+    // target: the first output is sent to every target (SET_CT_MRT_ENABLE 0) and target 1's blending multiplies it by zero.
+    bool Deko3DSetExtraWriteMask(RenderCommandList *commandList, uint32_t mask, bool zero = false);
     // fnxf_xiii (2026-11-06, the renderer's FSR 3 passes, render/fsr3.cpp): compute work with deko3d's own bindings, which
     // the RenderPipelineLayout model does not offer (storage images): the uniform buffers, textures (deko3d handles:
     // image id | sampler id << 20) and images (image ids of descriptors written for load/store) at bindings 0.. of the
@@ -820,6 +833,8 @@ namespace plume {
     // fnxf_xiii (2026-11-07): the size the swapchain's images are made at from its next resize() (the window's size set
     // to it); 0 x 0: the window's own.
     void Deko3DSetSwapChainSize(RenderSwapChain *swapChain, uint32_t width, uint32_t height);
+    // perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation): the number of images (at the next resize).
+    void Deko3DSetSwapChainImages(RenderSwapChain *swapChain, uint32_t count);
     // The image descriptor at 'descriptorIndex' of the set, for loads and stores (a storage image: the texture needs
     // RenderTextureFlag::STORAGE); its image id (what the shaders' handles hold), or ~0u.
     uint32_t Deko3DWriteStorageDescriptor(RenderDescriptorSet *set, uint32_t descriptorIndex, const RenderTexture *texture,
@@ -853,7 +868,9 @@ namespace plume {
         bool depthCompression = false;
         // fnxf_xiii (2026-10-22): hardware compression on multisampled render targets too. Off: Renut reads a
         // multisampled target through deko3d's decayed (2D) descriptor, which misreads compressed tiles (blocks).
-        bool msCompression = false;
+        // perf/exact-cpu (2026-12-29): 0 none, or bits: 1 colour, 2 depth, 4 the depth's compressed values written out
+        // (the GPU's own decompression) before a shader reads them.
+        uint32_t msCompression = 0;
         // fnxf_xiii (2026-10-22): image heap chunks (64 MB) made with the device, while the heap is in one piece: a
         // fragmented heap later had 776 MB free and not one 64 MB piece. More are still made as needed.
         uint32_t imageReserveChunks = 0;

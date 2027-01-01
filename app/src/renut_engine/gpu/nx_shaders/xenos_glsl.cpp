@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "renut_engine/gpu/nx_shaders/shadow_gather.h"
 #include "renut_engine/gpu/nx_shaders/xr_pch.h"
 #include "shader_recompiler.h"
 
@@ -19,7 +20,7 @@ namespace renut::nxs {
 
 namespace {
 // Bump when the translation changes in a way the header's text does not show (shader_recompiler.cpp).
-constexpr uint64_t kTranslatorVersion = 9;  // 9: fnxf_xiii_pred_select knows its branch's predicate inside it (2026-12-16, from mf2_nx); 8: dynamic resolution a compile-time switch (constant 914 bit 0, 2026-11-19); 7: the motion vectors a compile-time switch (constant 914 bit 2, 2026-11-16); 2: TrimUnusedFunctions; 3: the fnxf_xiii_ names in the GLSL (2026-10-22);
+constexpr uint64_t kTranslatorVersion = 10;  // 10: shadow_gather.h (2026-12-31); 9: fnxf_xiii_pred_select knows its branch's predicate inside it (2026-12-16, from mf2_nx); 8: dynamic resolution a compile-time switch (constant 914 bit 0, 2026-11-19); 7: the motion vectors a compile-time switch (constant 914 bit 2, 2026-11-16); 2: TrimUnusedFunctions; 3: the fnxf_xiii_ names in the GLSL (2026-10-22);
                                             // 4: the old deko3d passes (2026-10-23); 5: MotionVectorPass (2026-11-06);
                                             // 6: the bound 2D fetches' descriptor word (dynamic resolution, 2026-11-07)
 }  // namespace
@@ -665,9 +666,26 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   out = {};
   out.hash = XXH3_64bits(container, size);
   out.pixel = recompiler.isPixelShader;
-  out.glsl = TrimUnusedFunctions(MotionVectorPass(
-      StageInterfacePasses(BoundTexturePass(recompiler.out, recompiler.isPixelShader), recompiler.isPixelShader),
-      recompiler.isPixelShader));
+  // perf/exact-cpu (2026-12-31): shadow_gather.h; the fetch constant from the binding's texture word (texb=k:<offset>).
+  std::string bound = BoundTexturePass(recompiler.out, recompiler.isPixelShader);
+  uint32_t gather_flags = 0;
+  if (recompiler.isPixelShader) {
+    int binding = -1;
+    std::string gathered = ShadowGatherPass(bound, &binding);
+    const size_t texb = bound.find(" texb=");
+    if (const size_t at = binding >= 0 && texb != std::string::npos
+                              ? bound.find((binding ? "," : "=") + std::to_string(binding) + ":", texb)
+                              : std::string::npos;
+        at != std::string::npos) {
+      const int word = std::atoi(bound.c_str() + bound.find(':', at) + 1);
+      if (word >= 0 && word < 32 * 4) {  // the 2D textures' words are the shared constants' first
+        gather_flags = kShaderFlagShadowGather | uint32_t(word / 4) << 8;
+        bound = std::move(gathered);
+      }
+    }
+  }
+  out.glsl = TrimUnusedFunctions(MotionVectorPass(StageInterfacePasses(bound, recompiler.isPixelShader),
+                                                  recompiler.isPixelShader));
 
   ShaderCacheEntry &e = out.entry;
   e.hash = out.hash;
@@ -679,7 +697,7 @@ bool Translate(const uint8_t *container, size_t size, TranslatedShader &out) {
   std::memcpy(e.floatConstants, recompiler.floatConstants, sizeof(e.floatConstants));
   e.vertexInputCount = uint32_t(recompiler.vertexInputs.size());
   e.literalCount = uint32_t(recompiler.cbufLiterals.size());
-  e.shaderFlags = recompiler.shaderFlags;
+  e.shaderFlags = recompiler.shaderFlags | gather_flags;
 
   out.inputs.reserve(recompiler.vertexInputs.size());
   for (const auto &v : recompiler.vertexInputs)

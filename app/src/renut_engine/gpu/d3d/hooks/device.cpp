@@ -72,6 +72,9 @@ void GlareModelsPresent();  // fnxf_xiii (2026-11-16, fnxf_xiii_diag_glare): d3d
 extern std::atomic<uint64_t> g_fnxf_xiii_draws, g_fnxf_xiii_draws_dropped;
 extern std::atomic<uint64_t> g_fnxf_xiii_hook_counts[6];  // fnxf_xiii (2026-10-26): d3d/hooks/draw.cpp
 void FnxfXiiiDumpThreadStacks();  // src/fnxf_xiii_stall_dump.cpp
+// cpu/fnxf_xiii_job_diag.cpp (fnxf_xiii_diag_job_trace)
+bool FnxfXiiiJobTraceOn();
+void FnxfXiiiJobTraceWait(char kind, int64_t begin, uint32_t detail);
 
 // fnxf_xiii (2026-10-20, from sa2-nx): the SDK's Switch core layout (sdk/src/system/xthread.cpp).
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred);
@@ -931,6 +934,9 @@ u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 type, u32 /*no_kick*/) {
     }
   }
   renut::frame_stats::OnGameThreadWait(std::chrono::duration<double, std::milli>(waited).count());
+  if (FnxfXiiiJobTraceOn()) [[unlikely]]
+    FnxfXiiiJobTraceWait('F', std::chrono::duration_cast<std::chrono::nanoseconds>(waiting.time_since_epoch()).count(),
+                         type);
   {
     FenceWaitStats &st = g_fence_waits[type & 31];
     const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(waited).count());
@@ -1421,7 +1427,7 @@ void SwapInterrupt(u8 *device, u32 front_buffer) {
     if (const u32 frame = *GuestPtr<const be_u32>(0x82C0D328u)) {
       auto &game_interval = *GuestPtr<be_u32>(frame + 5536);
       static std::atomic<bool> logged{false};
-      const u32 want = fnxf_xiii::frame_interval::GameVblanks();
+      const u32 want = fnxf_xiii::frame_interval::GameVblanks(rex::latency::SwapCount());
       if (u32(game_interval) != want && !logged.exchange(true))
         RGPU_INFO("[interval] the game's frame limiter asked for {} vblanks a frame: {} (fnxf_xiii_frame_interval)",
                   u32(game_interval), want);

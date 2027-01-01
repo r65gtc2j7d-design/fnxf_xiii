@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>  // fnxf_xiii (2026-10-24): switch_guest_thread_cores
+#include <rex/ab_trial.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -85,8 +86,17 @@ REXCVAR_DEFINE_STRING(switch_guest_thread_cores, "829E0338:4,82795650:6,82793F78
 // ~40% longer than outside fights for the same work. Now cores 1 and 2 (1 preferred: the render thread's, idle ~80%).
 REXCVAR_DEFINE_INT32(switch_audio_thread_cores, 6, "Kernel",
                      "Switch: core mask of the XMA Decoder and Audio Worker threads (bit n = core n; 7 = all three, "
-                     "as before; 0 = leave as created)")
-    .range(0, 7)
+                     "as before; 0 = leave as created). Bit 3 (the system's core) counts only where the process may use "
+                     "it; without it 8 alone is 6")
+    .range(0, 15)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// perf/exact-cpu (2026-12-29): the game's main thread sleeps ~3 ms a frame in busy fights on the audio engine's critical
+// section (829BAEA8), held by the mixing thread for as long as it mixes, on core 2, which it shares with the XMA
+// decoder, the job workers and the vfx threads; core 0 is idle meanwhile.
+REXCVAR_DEFINE_BOOL(switch_main_core_loan, false, "Kernel",
+                    "Switch: while the main thread sleeps on a critical section held by a thread that "
+                    "switch_guest_thread_cores keeps off core 0, that thread may also run on core 0. Scheduling only")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 #if REX_PLATFORM_SWITCH
@@ -411,7 +421,7 @@ const std::vector<GuestThreadPlacement>& GuestThreadPlacements() {
                                                                                      : colon2 - colon - 1)
                                       .c_str(),
                                   nullptr, 16)) &
-            0x7;
+            0xF;
         uint32_t p = colon2 == std::string::npos ? 0 : uint32_t(std::strtoul(item.substr(colon2 + 1).c_str(), nullptr, 16));
         if (p) {
           static const uint64_t allowed = [] {
@@ -441,6 +451,12 @@ uint32_t GuestThreadCoresFor(uint32_t entry) {
       return t.mask;
   return 0;
 }
+// perf/exact-cpu (2026-12-29): `mask` without the cores this process may not use (core 3: only where its NPDM allows it),
+// `fallback` when none is left; 0 stays 0.
+uint32_t CoresOfProcess(uint32_t mask, uint32_t fallback) {
+  static const uint32_t process = RexSwitchProcessCores();
+  return !mask ? 0u : mask & process ? mask & process : fallback & process;
+}
 // Its priority, or 0 (unchanged).
 uint32_t GuestThreadPriorityFor(uint32_t entry) {
   for (const auto& t : GuestThreadPlacements())
@@ -453,6 +469,53 @@ uint32_t GuestThreadPriorityFor(uint32_t entry) {
 extern "C" int RexSwitchGuestPriority(void) {
   static const int priority = std::clamp(int(REXCVAR_GET(switch_guest_priority)), 0x2D, 0x3B);
   return priority;
+}
+
+namespace {
+// switch_main_core_loan: the threads switch_guest_thread_cores keeps off core 0 (they live as long as the game), and the
+// thread alone on core 0 (RexSetGuestThreadCoreLayout's caller), by their guest objects.
+struct CoreLoan {
+  std::atomic<uint32_t> guest{0};
+  void* native = nullptr;
+  uint32_t mask = 0;
+};
+CoreLoan g_loans[16];
+std::atomic<uint32_t> g_loan_lender{0};
+
+void CoreLoanRegister(uint32_t guest, void* native, uint32_t mask) {
+  static std::mutex mutex;
+  std::lock_guard lock(mutex);
+  for (CoreLoan& l : g_loans) {
+    if (const uint32_t have = l.guest.load(std::memory_order_relaxed); have && have != guest)
+      continue;
+    l.native = native;
+    l.mask = mask;
+    l.guest.store(guest, std::memory_order_release);
+    return;
+  }
+}
+}  // namespace
+
+// kernel/xboxkrnl/xboxkrnl_rtl.cpp: `waiter` is about to sleep on a critical section `owner` holds (guest thread objects).
+// Returns what RexMainCoreLoanEnd takes, 0 when nothing was changed.
+uint32_t RexMainCoreLoanBegin(uint32_t waiter, uint32_t owner) {
+  if (!owner || waiter != g_loan_lender.load(std::memory_order_relaxed) || RexAbFlipped(kRexAbCoreLoan))
+    return 0;
+  for (uint32_t i = 0; i < std::size(g_loans); ++i) {
+    CoreLoan& l = g_loans[i];
+    const uint32_t guest = l.guest.load(std::memory_order_acquire);
+    if (!guest)
+      return 0;
+    if (guest == owner)
+      return RexSwitchSetThreadMaskOf(l.native, 31 - __builtin_clz(l.mask), l.mask | 1) ? i + 1 : 0;
+  }
+  return 0;
+}
+void RexMainCoreLoanEnd(uint32_t loan) {
+  if (loan) {
+    CoreLoan& l = g_loans[loan - 1];
+    RexSwitchSetThreadMaskOf(l.native, 31 - __builtin_clz(l.mask), l.mask);
+  }
 }
 
 namespace {
@@ -607,7 +670,7 @@ X_STATUS XThread::Create() {
     RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
     // fnxf_xiii (2026-10-28): switch_audio_thread_cores.
     if (!guest_thread_ && (thread_name_.starts_with("XMA Decoder") || thread_name_.starts_with("Audio Worker"))) {
-      if (const uint32_t mask = uint32_t(REXCVAR_GET(switch_audio_thread_cores)) & 7u) {
+      if (const uint32_t mask = CoresOfProcess(uint32_t(REXCVAR_GET(switch_audio_thread_cores)) & 15u, 6u)) {
         const bool ok = RexSwitchSetCurrentThreadMask(__builtin_ctz(mask), mask);
         REXSYS_INFO("[threads] {}: cores mask {:X}, core {} preferred (switch_audio_thread_cores){}", thread_name_, mask,
                     __builtin_ctz(mask), ok ? "" : " NOT SET");
@@ -631,9 +694,13 @@ X_STATUS XThread::Create() {
         RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
       // fnxf_xiii (2026-10-24): switch_guest_thread_cores
       if (const uint32_t own = GuestThreadCoresFor(creation_params_.start_address)) {
-        const bool ok = RexSwitchSetCurrentThreadMask(31 - __builtin_clz(own), own);
+        const uint32_t use = CoresOfProcess(own, 7u);  // preferred: the highest of cores 0-2; core 3 takes what waits
+        const uint32_t main3 = use & 7u ? use & 7u : use;
+        const bool ok = RexSwitchSetCurrentThreadMask(31 - __builtin_clz(main3), use);
         if (REXCVAR_GET(log_diagnostics)) REXSYS_INFO("[threads] {} (entry {:08X}): cores mask {:X} (switch_guest_thread_cores){}", thread_name_,
                     creation_params_.start_address, own, ok ? "" : " NOT SET");
+        if (REXCVAR_GET(switch_main_core_loan) && !(own & 1))
+          CoreLoanRegister(guest_object(), thread_->native_handle(), own);
       }
     }
 #endif
@@ -1710,6 +1777,10 @@ extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_m
     if (thread.get() == caller) {
       g_layout_caller_is_main.store(thread->main_thread(), std::memory_order_relaxed);
       thread->thread()->set_affinity_mask(uint64_t(1) << main_core);
+      if (REXCVAR_GET(switch_main_core_loan) && main_core == 0) {
+        rex::system::g_loan_lender.store(thread->guest_object(), std::memory_order_relaxed);
+        REXSYS_INFO("[threads] core 0 lent while its thread waits on a critical section (switch_main_core_loan)");
+      }
     } else if (const uint32_t own = rex::system::GuestThreadCoresFor(thread->creation_params()->start_address)) {
       // fnxf_xiii (2026-10-24): switch_guest_thread_cores outranks the layout (threads made before the first Swap)
       if (!RexSwitchSetThreadMaskOf(thread->thread()->native_handle(), 31 - __builtin_clz(own), own))

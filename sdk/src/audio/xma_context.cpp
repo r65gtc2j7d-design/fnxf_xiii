@@ -38,6 +38,9 @@
 #include <arm_neon.h>
 #endif
 
+#include <rex/ab_trial.h>
+#include "xma_cache.h"
+
 extern "C" {
 #if REX_COMPILER_MSVC
 #pragma warning(push)
@@ -62,6 +65,15 @@ REXCVAR_DEFINE_INT32(audio_dump_xma_contexts, 12, "Audio",
                      "Diagnostic: maximum number of XMA contexts that are dumped");
 REXCVAR_DEFINE_INT32(audio_dump_xma_mb, 32, "Audio",
                      "Diagnostic: maximum MB of accumulated XMA audio not yet written");
+// perf/exact-cpu (2026-12-29): off until its samples are checked on the console and its gain measured.
+REXCVAR_DEFINE_BOOL(audio_xma_cache, true, "Audio",
+                    "Keep the last XMA frames decoded: a sound played again is copied instead of decoded again. Same samples")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(audio_xma_cache_mb, 64, "Audio", "audio_xma_cache: memory it may use, in MB")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(audio_xma_cache_verify, false, "Audio",
+                    "Diagnostic: every 5th frame audio_xma_cache hands out is decoded as well and compared; [xma cache] lines")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(audio_dump_xma_min_s, 2, "Audio",
                      "Diagnostic: minimum seconds of an XMA sound that are saved when it ends");
 
@@ -528,6 +540,7 @@ void XmaContext::ResetDecoderState() {
     av_context_->sample_rate = 0;
     av_context_->channels = 0;
   }
+  cache_format_ = 0;  // perf/exact-cpu (audio_xma_cache): the next frame starts a sound
   raw_frame_.fill(0);
   in_silence_ = false;  // a new sound does not inherit the previous one's silence
   current_frame_remaining_subframes_ = 0;
@@ -907,6 +920,96 @@ bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
   return true;
 }
 
+// perf/exact-cpu (2026-12-29, audio_xma_cache).
+namespace {
+xma_cache::Cache g_xma_cache;
+xma_cache::Counters g_xma_cache_counters;
+
+bool XmaCacheOn() {
+  static const bool on = REXCVAR_GET(audio_xma_cache);
+  return on && !RexAbFlipped(kRexAbXmaCache);
+}
+
+void ReportXmaCache() {
+  static std::atomic<int64_t> last_ms{0};
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  int64_t last = last_ms.load(std::memory_order_relaxed);
+  if (now - last < 10000 || !last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed) || !last)
+    return;
+  auto& c = g_xma_cache_counters;
+  size_t entries = 0, bytes = 0;
+  g_xma_cache.Size(entries, bytes);
+  const uint64_t frames = c.frames.exchange(0, std::memory_order_relaxed), hits = c.hits.exchange(0, std::memory_order_relaxed);
+  REXLOG_INFO("[xma cache] {:.1f} s: {} frames, {} from the cache ({:.1f} %), {:.1f} ms decoding, {} catch-ups; {} kept "
+              "({:.1f} MB), {} let go; checked {}, {} differ",
+              double(now - last) / 1000.0, frames, hits, frames ? 100.0 * double(hits) / double(frames) : 0.0,
+              double(c.decode_ns.exchange(0, std::memory_order_relaxed)) / 1e6, c.replays.exchange(0, std::memory_order_relaxed),
+              entries, double(bytes) / 1048576.0, c.evicted.exchange(0, std::memory_order_relaxed),
+              c.checked.load(std::memory_order_relaxed), c.differ.load(std::memory_order_relaxed));
+}
+}  // namespace
+
+// The frame in av_packet_, if it was decoded before at this place of this sound: its samples in raw_frame_.
+bool XmaContext::FrameFromCache(uint32_t sample_rate, uint32_t channels) {
+  const uint32_t format = sample_rate * 2 + channels - 1;
+  if (cache_format_ != format) {  // where PrepareDecoder opens the decoder again: a sound's first frame
+    cache_format_ = format;
+    cache_at_ = xma_cache::Cache::Root(sample_rate, channels);
+    cache_behind_ = 0;
+    if (av_context_)
+      av_context_->sample_rate = 0;  // opened again at the first frame that is decoded
+  }
+  if (!XmaCacheOn()) {
+    cache_at_ = 0;
+    return false;
+  }
+  g_xma_cache_counters.frames.fetch_add(1, std::memory_order_relaxed);
+  if (!cache_at_)
+    return false;
+  const size_t size = size_t(av_packet_->size), pcm = size_t(kBytesPerFrameChannel) * channels;
+  const uint64_t at = g_xma_cache.Find(cache_at_, av_packet_->data, size, raw_frame_.data(), pcm);
+  if (!at)
+    return false;
+  cache_at_ = at;
+  g_xma_cache_counters.hits.fetch_add(1, std::memory_order_relaxed);
+  std::swap(cache_unseen_[0], cache_unseen_[1]);
+  auto& unseen = cache_unseen_[1];
+  unseen.assign(av_packet_->data, av_packet_->data + size);
+  unseen.resize(size + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+  cache_behind_ = std::min(cache_behind_ + 1, 2u);
+  return true;
+}
+
+// The decoder as if it had decoded every frame so far. Only the frame before counts (its second half overlaps with the next
+// one, FFmpeg's decode_frame); two are decoded.
+void XmaContext::CatchUpDecoder() {
+  if (!cache_behind_)
+    return;
+  uint8_t* const packet = av_packet_->data;
+  const int size = av_packet_->size;
+  for (uint32_t i = 2 - cache_behind_; i < 2; ++i) {
+    av_packet_->data = cache_unseen_[i].data();
+    av_packet_->size = int(cache_unseen_[i].size() - AV_INPUT_BUFFER_PADDING_SIZE);
+    DecodePacket(av_context_, av_packet_, av_frame_);
+  }
+  av_packet_->data = packet;
+  av_packet_->size = size;
+  cache_behind_ = 0;
+  g_xma_cache_counters.replays.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The frame just decoded into raw_frame_.
+void XmaContext::AddFrameToCache(bool decoded, uint32_t channels) {
+  if (!decoded || !XmaCacheOn())
+    cache_at_ = 0;
+  if (!cache_at_)
+    return;
+  cache_at_ = g_xma_cache.Add(cache_at_, av_packet_->data, size_t(av_packet_->size), raw_frame_.data(),
+                              size_t(kBytesPerFrameChannel) * channels, size_t(REXCVAR_GET(audio_xma_cache_mb)) << 20,
+                              g_xma_cache_counters);
+}
+
 void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   SCOPE_profile_cpu_f("apu");
 
@@ -1055,21 +1158,49 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   const uint32_t padding_start =
       static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
 
-  if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
-    raw_frame_.fill(0);
-    data->error_status = 4;
-    return;
-  }
   PreparePacket(packet_info.current_frame_size_, padding_start);
-  const bool decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+  // perf/exact-cpu (2026-12-29, audio_xma_cache)
+  const uint32_t channels = data->is_stereo ? 2 : 1;
+  const bool from_cache = FrameFromCache(uint32_t(GetSampleRate(data->sample_rate)), channels);
+  static const bool verify = REXCVAR_GET(audio_xma_cache_verify);
+  std::array<uint8_t, kBytesPerFrameChannel * 2> kept;
+  bool check = false;
+  if (from_cache && verify) [[unlikely]] {
+    static std::atomic<uint32_t> turn{0};
+    check = turn.fetch_add(1, std::memory_order_relaxed) % 5 == 0;
+    if (check) {
+      kept = raw_frame_;
+      cache_unseen_[0].swap(cache_unseen_[1]);  // this frame is decoded below: only the one before is caught up with
+      --cache_behind_;
+    }
+  }
+  bool decoded = from_cache;
+  if (!from_cache || check) {
+    if (PrepareDecoder(data->sample_rate, bool(data->is_stereo)) < 0) {
+      raw_frame_.fill(0);
+      data->error_status = 4;
+      cache_at_ = 0;
+      return;
+    }
+    const auto from = std::chrono::steady_clock::now();
+    CatchUpDecoder();
+    decoded = DecodePacket(av_context_, av_packet_, av_frame_);
+    g_xma_cache_counters.decode_ns.fetch_add(uint64_t((std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
+  }
   if (decoded) {
     // ConvertFrame writes the whole frame (half the buffer for mono): only the rest is cleared, as the
     // full clear before it did.
     if (!data->is_stereo) {
       std::memset(raw_frame_.data() + kBytesPerFrameChannel, 0, raw_frame_.size() - kBytesPerFrameChannel);
     }
-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
-                 raw_frame_.data());
+    if (!from_cache || check)
+      ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), bool(data->is_stereo),
+                   raw_frame_.data());
+    if (check) {
+      g_xma_cache_counters.checked.fetch_add(1, std::memory_order_relaxed);
+      if (std::memcmp(kept.data(), raw_frame_.data(), size_t(kBytesPerFrameChannel) * channels) != 0)
+        g_xma_cache_counters.differ.fetch_add(1, std::memory_order_relaxed);
+    }
     // Diagnostic (audio_dump_xma_s): the whole frame as it comes out of FFmpeg.
     DumpXma(id(), 0, GetSampleRate(data->sample_rate), data->is_stereo ? 2 : 1, raw_frame_.data(),
               size_t(kBytesPerFrameChannel) << data->is_stereo);
@@ -1091,6 +1222,10 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   } else {
     raw_frame_.fill(0);  // as before when nothing was decoded (nothing reads it then)
   }
+  if (!from_cache)
+    AddFrameToCache(decoded, channels);
+  if (XmaCacheOn())
+    ReportXmaCache();
 
   // Compute where to go next.
   if (is_loop_end_frame) {

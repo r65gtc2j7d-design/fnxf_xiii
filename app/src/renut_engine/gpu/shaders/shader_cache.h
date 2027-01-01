@@ -45,6 +45,9 @@ struct ShaderCacheEntry {
 // ShaderCacheEntry::shaderFlags: the pixel shader kills pixels (a kill instruction, not the alpha test) / writes depth.
 constexpr uint32_t kShaderFlagPixelKill = 1;
 constexpr uint32_t kShaderFlagPixelDepth = 2;
+// perf/exact-cpu (2026-12-31, nx_shaders/shadow_gather.h): the pixel shader has the four-gather form of its shadow filter
+// (constant 915); bits 8-12 the fetch constant it reads.
+constexpr uint32_t kShaderFlagShadowGather = 4;
 
 // fnxf_xiii: a literal register's value as the shader defines it (host-order words).
 struct ShaderLiteral {

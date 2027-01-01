@@ -16,6 +16,10 @@
 // elsewhere still work against them: they are a CAS on the same word) and the
 // waits block in the kernel's address arbiter after a short spin.
 
+#include "cpu/fnxf_xiii_effect_sync.h"
+
+#include <rex/ab_trial.h>
+#include <rex/cvar.h>
 #include <rex/hook.h>
 
 #include <atomic>
@@ -26,6 +30,16 @@
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
+
+// perf/exact-cpu (2026-12-29): cpu/fnxf_xiii_effect_sync.h says why neither changes a result.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_native_effect_queue, true, "fnxf_xiii",
+                    "CPU: the wait queue between the main thread and the effect threads as native code (one short lock "
+                    "and one sleep a wait, instead of a critical section and three kernel events)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fnxf_xiii_effect_early_start, false, "fnxf_xiii",
+                    "CPU: an effect thread begins a phase once its list is ready, without waiting for the slowest of the "
+                    "four to be awake")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REX_EXTERN(__imp__sub_8274AFC0);
 REX_EXTERN(__imp__sub_8274B028);
@@ -99,7 +113,7 @@ inline void Relax() {
 // Waits while keep(value) holds.
 template <typename Keep>
 inline void WaitWhile(Word& w, Keep keep) {
-  for (int i = 0; i < 64; ++i) {
+  for (int i = 0, n = RexAbFlipped(kRexAbVfxSpin) ? 1024 : 64; i < n; ++i) {
     if (!keep(Load(w))) return;
     Relax();
   }
@@ -116,7 +130,52 @@ inline void WaitWhile(Word& w, Keep keep) {
   }
 }
 
+namespace es = fnxf_xiii::effect_sync;
+
+struct Arbiter {
+  static void Wait(Word& w, uint32_t raw, int64_t ns) {
+#ifdef __SWITCH__
+    svcWaitForAddress(&w, ArbitrationType_WaitIfEqual, static_cast<int32_t>(raw), ns);
+#else
+    (void)w, (void)raw, (void)ns;
+    std::this_thread::yield();
+#endif
+  }
+  static void Wake(Word& w) { ::Wake(w); }
+};
+
+struct SpinThenSleep {
+  template <typename Keep>
+  void operator()(Word& w, Keep keep) const { WaitWhile(w, keep); }
+};
+
+thread_local es::StartState t_start;
+
+// The start barriers of the four phases, by the return address of their Arm call; the last phase has more barriers.
+bool EarlyStart(uint32_t lr, bool& more) {
+  static const bool on = REXCVAR_GET(fnxf_xiii_effect_early_start);
+  if (on == RexAbFlipped(kRexAbEffectEarly)) return false;
+  more = lr == 0x8274D3ECu;
+  return more || lr == 0x8274B6D8u || lr == 0x8274B820u || lr == 0x8274D05Cu;
+}
+
 }  // namespace
+
+#ifdef __SWITCH__
+bool FnxfXiiiEffectQueueOn() {
+  static const bool on = REXCVAR_GET(fnxf_xiii_native_effect_queue);
+  return on;
+}
+void FnxfXiiiEffectQueueWait(uint8_t* base, uint32_t queue) { es::WaitQueue<Arbiter>::Wait(base, queue); }
+
+REX_EXTERN(__imp__sub_8278F400);
+REX_HOOK_RAW(sub_8278F400) {
+  if (FnxfXiiiEffectQueueOn() && (ctx.r4.u32 & 0xFF))
+    es::WaitQueue<Arbiter>::WakeAll(base, ctx.r3.u32);
+  else
+    __imp__sub_8278F400(ctx, base);
+}
+#endif
 
 // Arm: returns 1 to the first arriver.
 REX_HOOK_RAW(sub_8274AFC0) {
@@ -127,15 +186,9 @@ REX_HOOK_RAW(sub_8274AFC0) {
   Word& count = At(base, obj + 32);
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
-  uint32_t expected = 0;
-  if (armed.compare_exchange_strong(expected, __builtin_bswap32(1u), std::memory_order_seq_cst)) {
-    count.store(__builtin_bswap32(n), std::memory_order_seq_cst);
-    Wake(count);
-    ctx.r3.u64 = 1;
-  } else {
-    WaitWhile(count, [](uint32_t v) { return v == 0; });
-    ctx.r3.u64 = 0;
-  }
+  bool more = false;
+  const bool early = EarlyStart(uint32_t(ctx.lr), more);
+  ctx.r3.u64 = es::ArmEarly<Arbiter>(armed, count, obj, n, early, more, t_start, SpinThenSleep{});
   std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
@@ -149,7 +202,9 @@ REX_HOOK_RAW(sub_8274B028) {
   Word& armed = At(base, obj + 48);
   std::atomic_thread_fence(std::memory_order_seq_cst);
 
-  if (FetchAdd(count, 0xFFFFFFFFu) == 1) {
+  if (es::PassEarly<Arbiter>(armed, count, leave, obj, t_start, SpinThenSleep{})) {
+    // fnxf_xiii_effect_early_start, chosen by the thread that armed it
+  } else if (FetchAdd(count, 0xFFFFFFFFu) == 1) {
     // Last arriver: release the others, wait until they have all left.
     Wake(count);
     FetchAdd(leave, n - 1);

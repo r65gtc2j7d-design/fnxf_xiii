@@ -50,6 +50,10 @@ struct DepthImage {
   u32 format_word = 0;
   // fnxf_xiii (2026-11-17, fnxf_xiii_colour_handover): a colour target's image (render/draw.cpp, "Colour hand-over").
   bool colour = false;
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs): half 'half' of pair 'pair' (render/draw.cpp, "Shadow pairs"); -1: an
+  // image of its own.
+  int8_t pair = -1;
+  uint8_t half = 0;
 };
 
 struct HostSurface {
@@ -107,6 +111,8 @@ struct HostSurface {
   std::vector<DepthImage::View> handover_views;
   uint32_t handed = 0;
   bool stencil_used = false;
+  int8_t pair = -1;  // its current image: DepthImage::pair, half
+  uint8_t half = 0;
 
   // gpu_profile labels of draws with it as the first target: color only,
   // color with depth, depth only. Made on first use.
@@ -207,6 +213,10 @@ void SwapDepthImageLocked(HostSurface &surface, DepthImage &image);
 void ColourHandOverBeforeCopyIntoLocked(HostSurface *surface);
 // A new image of the surface's size, format and samples for SwapDepthImageLocked; false when it cannot be made.
 bool MakeDepthImageLocked(const HostSurface &surface, DepthImage &image);
+uint64_t NextImageGenerationLocked();
+// perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_pairs): an image of a pair went for good (render/draw.cpp).
+void ShadowPairLostLocked(int8_t pair, uint8_t half);
+void FreeDepthViews(std::vector<DepthImage::View> &views);
 // Retires the image, its views and the framebuffers made over it (deferred past in-flight frames).
 void RetireDepthImageLocked(DepthImage &image);
 // Moves the image into 'layout' with a barrier on the open command list.

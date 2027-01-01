@@ -16,10 +16,13 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <rex/platform.h>
 
@@ -33,6 +36,7 @@
 #include <plume_vulkan.h>  // the VkPipeline of a plume pipeline (BeforePipelineBind)
 #endif
 
+#include <rex/ab_trial.h>
 #include <rex/cvar.h>
 REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-24): sdk/src/system/xobject.cpp
 #include <rex/filesystem.h>
@@ -45,6 +49,9 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-24): sdk/src/syst
 #include "me/me_platform_compat.h"  // RexSwitchPinCurrentThreadToCore and the priority helper (no-ops off the Switch)
 #include "renut_engine/gpu/backend/backend.h"
 #include "shader_cache.h"
+#if __has_include("fnxf_xiii_ro_data.h")
+#include "fnxf_xiii_ro_data.h"  // written by tools/ro_loads.py next to the generated code
+#endif
 
 // fnxf_xiii's own renderer defines these (me_native_system.cpp, masseffect_native_draws.cpp); they mean the same job
 // here: the renderer's main thread and its background pipeline compiles.
@@ -73,6 +80,51 @@ REXCVAR_DECLARE(bool, fnxf_xiii_gpu_tess_grid);   // likewise
 REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_blend_skip, false, "Game/Enhancements",
                     "Renut's renderer: fnxf_xiii_gpu_blend_skip (off since package 30: it broke the depth of field with "
                     "fnxf_xiii_gpu_bool_spec, and the deko3d renderer's river water)");
+
+// fnxf_xiii (2026-12-28, from tw2de_nx / fnxf_xiii-2): sdk/src/ui/switch_perf.cpp reads it by name.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_async_present, true, "Game/Enhancements",
+                    "The window's two binder calls of a present (queue the image, dequeue the next one) are made by a helper "
+                    "thread, so the render thread records the next frame instead of waiting for the compositor's answers. "
+                    "The same calls in the same order")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// perf/exact-cpu (2026-12-29): sdk/src/ui/switch_perf.cpp asks through RexSwitchGpuKindCacheOn below. On since 2026-12-31: a whole
+// series ran with it on the console, no error (IMPROVEMENTS.md; its first launch, before a fix, had ended in a system error).
+REXCVAR_DEFINE_BOOL(fnxf_xiii_gpu_kind_cache, true, "Game/Enhancements",
+                    "The driver is not asked to give GPU pages a memory kind they have already (an image made anew where one "
+                    "like it was: several render targets a frame in fights). The page tables are the same")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+extern "C" bool RexSwitchGpuKindCacheOn() {
+  return REXCVAR_GET(fnxf_xiii_gpu_kind_cache) && !RexAbFlipped(kRexAbKindCache);
+}
+#if defined(__SWITCH__)
+extern "C" void RexSwitchGpuKindStats(uint64_t *done, uint64_t *skipped);
+#endif
+
+// fnxf_xiii (2026-12-28): the numbers an optimisation is judged by (StatsGameFrame).
+REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_frame_times, false, "Game/Diagnostics",
+                    "Diagnostic: every 10 s a [frames] line: average, 1 % low, share of the frames over 33.3 ms and over "
+                    "35 ms, for the game's frame, the render thread's work and the GPU")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// perf/exact-cpu (2026-12-30): the proof, on the console, of tools/ro_loads.py's constants.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_ro_check, false, "Game/Diagnostics",
+                    "Diagnostic (with fnxf_xiii_diag_frame_times): every 10 s a [ro] line, whether the executable's read-only "
+                    "data in memory is still the image's (its constants are in the code, not read)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_INT32(fnxf_xiii_diag_ab_mask, 0, "Game/Diagnostics",
+                     "Diagnostic (with fnxf_xiii_diag_frame_times): the options of rex/ab_trial.h to compare inside one run "
+                     "(a sum of its bits): every 28 frames a random half of them changes side, and an [ab] line gives the "
+                     "frames' times. 0: off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fnxf_xiii_diag_ab_mask_high, 0, "Game/Diagnostics",
+                     "Diagnostic: the same for the bits of rex/ab_trial.h above the 32nd (1: the 32nd)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+static uint64_t AbMask() {
+  return uint64_t(uint32_t(REXCVAR_GET(fnxf_xiii_diag_ab_mask))) | uint64_t(uint32_t(REXCVAR_GET(fnxf_xiii_diag_ab_mask_high))) << 32;
+}
 
 REXCVAR_DEFINE_BOOL(fnxf_xiii_renut_half_pixel_offset, true, "Game/Enhancements",
                     "Renut's renderer: D3D9 pixel centres (PA_SU_VTX_CNTL.pix_center 0) move the viewport half a pixel, "
@@ -228,6 +280,54 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_depth_handover, true, "Game/Enhancements",
                     "target is bound again (then the resolve is drawn after all), and at the target's next whole clear "
                     "the texture takes that image and the target another. The shadow maps, resolved and cleared once a "
                     "frame, are never copied. The float a resolve writes is the depth it loads: same pixels");
+// perf/exact-cpu (2026-12-29): off until its image is compared on the console and its gain measured.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_shadow_words_direct, true, "Game/Enhancements",
+                    "deko3d renderer (GPU): the shadow cascades, which the game reads together as one 24_8 texture and as one "
+                    "8_8_8_8 texture, are written into those straight from their depth targets, by the same arithmetic, "
+                    "instead of into a float and a words texture each and then copied. Same bytes, 16 bytes of memory "
+                    "traffic a pixel instead of 28")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// perf/exact-cpu (2026-12-31)
+REXCVAR_DEFINE_BOOL(fnxf_xiii_lanczos_table, false, "Game/Enhancements",
+                    "deko3d renderer (GPU): the Lanczos-2 upscale from 1024x576 to 1280x720 reads its weights, which depend only on the "
+                    "column and on the row, from a table made once by the same arithmetic instead of computing them in every pixel")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_shadow_gather, false, "Game/Enhancements",
+                    "deko3d renderer (GPU): the shadow filter's nine point reads of the shadow map are four gathers of the same nine "
+                    "texels (nx_shaders/shadow_gather.h). Off: the nine reads")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_depth_restore_skip, true, "Game/Enhancements",
+                    "deko3d renderer (GPU): the two full-screen draws that put the scene's depth back after the game reused its EDRAM "
+                    "are left out when the depth image still holds what they would write (render/draw.cpp, DepthRestoreTestLocked)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_depth_later, true, "Game/Enhancements",
+                    "deko3d renderer (GPU): the resolve of one sample of a 2x depth target is drawn when a draw samples it or before the "
+                    "target's depth changes, not at once: one that nothing samples is not drawn (render/draw.cpp, Depth hand-over)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(fnxf_xiii_deko3d_shadow_words_view, 0, "Game/Enhancements",
+                    "deko3d renderer (GPU): the words of the two shadow cascades (the 1024x2048 8_8_8_8 texture over them) are read in "
+                    "the pair's image itself through a view of its 32-bit words, not drawn into a texture. 0: off; 1: the stencil in "
+                    "the low byte, as the Xbox has it; 2: in the high byte")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_shadow_pairs, true, "Game/Enhancements",
+                    "deko3d renderer (GPU): the images of the two shadow cascades are the two halves of one image, which the 1024x2048 "
+                    "24_8 texture the game reads them through then is: its depth is no longer drawn into another texture. And "
+                    "the words of a depth left in its target's image are drawn alone. Same values read")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// perf/exact-cpu (2026-12-29): off until its image is compared on the console and its gain measured.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_present_copy, true, "Game/Enhancements",
+                    "deko3d renderer (GPU): while the game's gamma ramp gives every 8-bit value back unchanged and the frame has "
+                    "the output's size, the frame goes to the display by a plain copy draw, without the three ramp fetches "
+                    "and three powers a pixel (nor the ramp's upload). Another ramp (the game's brightness setting), size or "
+                    "format takes the usual shader. Same bytes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// perf/exact-cpu (2026-12-29): off until its image is compared on the console and its gain measured.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_resolve_pairs, true, "Game/Enhancements",
+                    "deko3d renderer (GPU): the game copies samples 0 and 1 of its 2x scene into a texture each, twice a frame; "
+                    "when the second copy follows the first directly, one draw writes both textures instead of two draws one "
+                    "each. Same bytes (0 different on the console, tools/test_msaa_resolve.cpp)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_depth24, true, "Game/Enhancements",
                     "deko3d renderer (2026-10-19, GPU): a D24S8 depth target (the shadow maps, small render-to-texture "
                     "targets) as 24-bit unorm depth with stencil, the Xenos's own format, instead of 32-bit float: half "
@@ -250,6 +350,17 @@ REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_kick_submit, true, "Game/Enhancements",
                     "at the present: the GPU starts a frame's work while the render thread still records the rest, so "
                     "the frame (and the controller input in it) reaches the screen sooner. At most 3 more lists a "
                     "frame, each of at least 200 draws. Same commands in the same order");
+// perf/exact-cpu (2026-12-29)
+REXCVAR_DEFINE_INT32(fnxf_xiii_deko3d_soft_kicks, 0, "Game/Enhancements",
+                    "deko3d renderer (with fnxf_xiii_deko3d_kick_submit): the game kicks its ring only 3 times a frame, late, so "
+                    "the GPU got a whole frame in one piece at the present and worked on it only then: with the 30 FPS cap a "
+                    "frame whose Swap came less than its GPU time before the refresh was late. 1: the command list also ends "
+                    "at a resolve once it holds a quarter of the previous frame's draws, and goes to the GPU at the next one, "
+                    "but only while every byte its draws read from the game has been read (no vertex, fetch or texture fill "
+                    "waits for the game's kick): the same commands with the same data in the same order, started earlier. "
+                    "2, a diagnostic: the fills are read at that resolve too and hashed again at the game's kick; the "
+                    "[softkick] line counts those the game changed in between. 0: at the game's kicks only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(fnxf_xiii_deko3d_latency_trim, false, "Game/Enhancements",
                     "Input latency (2026-10-20, deko3d, no vsync): where the GPU is the limit a recorded frame waited in "
                     "the GPU's queue behind the one running (the GPU's frame time less the recording time: 30 ms and "
@@ -514,6 +625,8 @@ std::atomic<uint64_t> g_kind_depth_only{0}, g_kind_depth_plain{0}, g_kind_nothin
 std::atomic<uint64_t> g_depth_only_draws{0};  // fnxf_xiii_gpu_depth_only (package 28)
 std::atomic<uint64_t> g_resolves_drawn{0};  // fnxf_xiii_deko3d_draw_resolves (2026-10-18)
 std::atomic<uint64_t> g_resolves_skipped[2];  // fnxf_xiii_renut_resolve_skip (2026-10-19): colour, depth
+std::atomic<uint64_t> g_shadow_words_direct{0};  // perf/exact-cpu (2026-12-29)
+std::atomic<uint64_t> g_resolve_pairs[3]{};      // perf/exact-cpu (2026-12-29)
 std::atomic<uint64_t> g_words_lazy[3];  // fnxf_xiii_renut_depth_words_lazy: not written, written late, read stale
 std::atomic<uint64_t> g_handover[6];    // fnxf_xiii_deko3d_depth_handover (CountHandOver)
 std::atomic<uint64_t> g_fetch_misaligned[2];  // 2026-10-20: draws checked, draws off 16 bytes (CountFetchAlignment)
@@ -698,7 +811,172 @@ void AbApply(int target, bool on) {
 // 2026-10-20: CountDrawSource's counts (the render thread's).
 std::atomic<uint64_t> g_draw_source[2];
 
+// fnxf_xiii (2026-12-28, fnxf_xiii_diag_frame_times): the frame times of the 10 s being measured, one value a frame.
+// Guarded by g_stats.mutex. Nothing is kept or computed with the setting off.
+struct FrameTimes {
+  std::vector<float> game, render, gpu;
+  std::chrono::steady_clock::time_point start{};
+};
+FrameTimes g_frame_times;
 
+bool FrameTimesOn() {
+  static const bool on = REXCVAR_GET(fnxf_xiii_diag_frame_times);
+  return on;
+}
+
+void AddFrameTime(std::vector<float> &to, double ms) {
+  if (to.size() < 4096)
+    to.push_back(static_cast<float>(ms));
+}
+
+// "average; the mean of the slowest 1 % (one frame at least); worst; over 33.3 ms; over 35 ms". At a locked 30 the frames
+// sit on both sides of 33.33 ms by a few hundredths, so the 35 ms share is the one that counts late frames there.
+std::string FrameTimesText(std::vector<float> &ms) {
+  if (ms.empty())
+    return "no frame";
+  std::sort(ms.begin(), ms.end(), std::greater<float>());
+  double total = 0.0, slow = 0.0;
+  size_t over33 = 0, over35 = 0;
+  for (const float v : ms) {
+    total += v;
+    over33 += v > 33.334f;
+    over35 += v > 35.0f;
+  }
+  const size_t n = ms.size(), slowest = std::max<size_t>(1, n / 100);
+  for (size_t i = 0; i < slowest; ++i)
+    slow += ms[i];
+  double fast = 0.0;
+  for (size_t i = 0; i < slowest; ++i)
+    fast += ms[n - 1 - i];
+  const std::string text = fmt::format("{:.2f} ms, slowest 1 % {:.2f}, worst {:.2f}, over 33.3 ms {:.1f} %, over 35 ms {:.1f} %, "
+                                       "fastest 1 % {:.2f}",
+                                       total / double(n), slow / double(slowest), ms.front(),
+                                       100.0 * double(over33) / double(n), 100.0 * double(over35) / double(n),
+                                       fast / double(slowest));
+  return text;
+}
+
+// fnxf_xiii_diag_ro_check (perf/exact-cpu, 2026-12-30): 1.7 MB read, ~1 ms on the game's thread once every 10 s.
+void CheckReadOnlyData() {
+#if __has_include("fnxf_xiii_ro_data.h")
+  const uint8_t *data = rex::system::kernel_state()->memory()->virtual_membase() + kRoDataFirst;
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < kRoDataWords; ++i) {
+    uint64_t word;
+    std::memcpy(&word, data + size_t(i) * 8, 8);
+    sum = (sum ^ word) * 0x100000001B3ull;
+  }
+  if (sum == kRoDataSum)
+    REXLOG_INFO("[ro] {:08X}: {} bytes as in the image", kRoDataFirst, uint64_t(kRoDataWords) * 8);
+  else
+    REXLOG_ERROR("[ro] {:08X}: CHANGED, sum {:016X}, the image's is {:016X}", kRoDataFirst, sum, kRoDataSum);
+#endif
+}
+
+// The CPU's clock, measured (perf/exact-cpu): 32768 additions that wait for each other take 32768 cycles; the shortest of
+// three tries (~32 us each at 1020 MHz, once every 10 s), so that an interruption does not count. 0 off AArch64.
+double CpuMhz() {
+#if defined(__aarch64__)
+  double best = 0.0;
+  for (int k = 0; k < 3; ++k) {
+    uint64_t t0, t1, hz, n = 4096, x = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    asm volatile("isb\n mrs %0, cntpct_el0\n"
+                 "1: add %2, %2, #1\n add %2, %2, #1\n add %2, %2, #1\n add %2, %2, #1\n"
+                 "add %2, %2, #1\n add %2, %2, #1\n add %2, %2, #1\n add %2, %2, #1\n"
+                 "subs %3, %3, #1\n b.ne 1b\n isb\n mrs %1, cntpct_el0"
+                 : "=&r"(t0), "=&r"(t1), "+&r"(x), "+&r"(n)
+                 :
+                 : "cc");
+    if (t1 > t0)
+      best = std::max(best, 32768.0 * double(hz) / double(t1 - t0) / 1e6);
+  }
+  return best;
+#else
+  return 0.0;
+#endif
+}
+
+// fnxf_xiii_diag_ab_mask. A block of frames with a random set of the options flipped, then a block with the opposite set,
+// and so on; one [ab] line a block, its first frames (still under the block before) left out.
+struct AbTrial {
+  uint64_t random = 0;
+  bool second = false;
+  uint32_t frame = 0;
+  uint32_t frames = 0, slow = 0, renders = 0;
+  double ms = 0.0, ms2 = 0.0, render_ms = 0.0;
+  uint32_t gpus = 0, gpu_slow = 0;
+  double gpu_ms = 0.0;
+};
+AbTrial g_ab;
+
+void AbTrialFrameLocked(double frame_ms) {
+  constexpr uint32_t kSkip = 3, kBlock = 27;
+  const uint64_t mask = AbMask();
+  AbTrial &a = g_ab;
+  if (a.frame > kSkip) {
+    ++a.frames;
+    a.ms += frame_ms;
+    a.ms2 += frame_ms * frame_ms;
+    a.slow += frame_ms > 33.34;
+  }
+  if (++a.frame <= kBlock)
+    return;
+  const uint64_t flipped = g_rex_ab_flip.load(std::memory_order_relaxed);
+  REXLOG_INFO("[ab] flipped {:X} of {:X}: {} frames, {:.3f} ms, squares {:.3f}, over 33.3 ms {}; render {} frames, {:.3f} ms; GPU {} frames, {:.3f} ms, over 33.3 ms {}",
+              flipped, mask, a.frames, a.ms, a.ms2, a.slow, a.renders, a.render_ms, a.gpus, a.gpu_ms, a.gpu_slow);
+  if (!a.random)
+    a.random = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) | 1u;
+  uint64_t next = ~flipped & mask;
+  if (a.second) {
+    a.random ^= a.random << 13;  // xorshift64*: the high bits of the product, twice
+    a.random ^= a.random >> 7;
+    a.random ^= a.random << 17;
+    const uint64_t mixed = a.random * 0x2545F4914F6CDD1Dull;
+    next = (mixed ^ mixed >> 32) & mask;
+  }
+  const bool second = !a.second;
+  const uint64_t random = a.random;
+  a = {};
+  a.random = random;
+  a.second = second;
+  g_rex_ab_flip.store(next, std::memory_order_relaxed);
+}
+
+void FrameTimesLocked(std::chrono::steady_clock::time_point now, double frame_ms) {
+  if (AbMask())
+    AbTrialFrameLocked(frame_ms);
+  FrameTimes &t = g_frame_times;
+  if (t.start == std::chrono::steady_clock::time_point{})
+    t.start = now;
+  AddFrameTime(t.game, frame_ms);
+  const double since = std::chrono::duration<double>(now - t.start).count();
+  if (since < 10.0)
+    return;
+  const size_t frames = t.game.size();
+  const std::string game = FrameTimesText(t.game);  // sorts: the slowest first
+  double slow = 0.0;
+  const size_t slowest = std::max<size_t>(1, frames / 100);
+  for (size_t i = 0; i < slowest; ++i)
+    slow += t.game[i];
+  uint64_t kinds_set = 0, kinds_skipped = 0;
+#if defined(__SWITCH__)
+  RexSwitchGpuKindStats(&kinds_set, &kinds_skipped);
+#endif
+  REXLOG_INFO("[frames] {:.1f} s, {} frames: {:.2f} fps, 1 % low {:.2f} fps; game frame {}; render thread busy {}; GPU {}; "
+              "CPU {:.0f} MHz; GPU memory kinds set {:.1f} a frame, already set {:.1f}",
+              since, frames, double(frames) / since, slow > 0.0 ? 1000.0 * double(slowest) / slow : 0.0, game,
+              FrameTimesText(t.render), FrameTimesText(t.gpu), CpuMhz(), double(kinds_set) / double(frames),
+              double(kinds_skipped) / double(frames));
+  if (REXCVAR_GET(fnxf_xiii_diag_ro_check))
+    CheckReadOnlyData();
+  if (const std::string soft = ::renut::gpu::Video::SoftKickReport(); !soft.empty())
+    REXLOG_INFO("[softkick] {}", soft);  // perf/exact-cpu (2026-12-29)
+  t.game.clear();
+  t.render.clear();
+  t.gpu.clear();
+  t.start = now;
+}
 }  // namespace
 
 void StatsGameFrame() {
@@ -712,6 +990,8 @@ void StatsGameFrame() {
   ++g_stats.halves[g_stats.half].game_frames;
   // Each frame's time goes to the half it ran in, so a half still running at a report counts what it has so far.
   g_stats.halves[g_stats.half].seconds += std::chrono::duration<double>(now - g_stats.last_frame).count();
+  if (FrameTimesOn())
+    FrameTimesLocked(now, std::chrono::duration<double, std::milli>(now - g_stats.last_frame).count());
   g_stats.last_frame = now;
   int target = AbTargetLocked();
   if (target && std::chrono::duration<double>(now - g_stats.half_start).count() >= double(REXCVAR_GET(fnxf_xiii_renut_ab_s))) {
@@ -854,7 +1134,9 @@ void StatsGameFrame() {
               "{} with the copy (made only when resolved since); {} binds of a depth resolve's float target; {} colour "
               "resolves drawn (fnxf_xiii_deko3d_draw_resolves); resolves of an unchanged source not done again "
               "(fnxf_xiii_renut_resolve_skip): {} colour, {} depth; depth resolves without their words "
-              "(fnxf_xiii_renut_depth_words_lazy): {}, words written late {}, read stale {}",
+              "(fnxf_xiii_renut_depth_words_lazy): {}, words written late {}, read stale {}; shadow cascades drawn in place "
+              "(fnxf_xiii_deko3d_shadow_words_direct): {}; samples 0 and 1 copied by one draw (fnxf_xiii_deko3d_resolve_pairs): {}, "
+              "apart after all {}, too early {}",
               g_words_viewed.exchange(0, std::memory_order_relaxed), g_words_copied.exchange(0, std::memory_order_relaxed),
               g_depth_float_sampled.exchange(0, std::memory_order_relaxed),
               g_resolves_drawn.exchange(0, std::memory_order_relaxed),
@@ -862,7 +1144,11 @@ void StatsGameFrame() {
               g_resolves_skipped[1].exchange(0, std::memory_order_relaxed),
               g_words_lazy[0].exchange(0, std::memory_order_relaxed),
               g_words_lazy[1].exchange(0, std::memory_order_relaxed),
-              g_words_lazy[2].exchange(0, std::memory_order_relaxed));
+              g_words_lazy[2].exchange(0, std::memory_order_relaxed),
+              g_shadow_words_direct.exchange(0, std::memory_order_relaxed),
+              g_resolve_pairs[0].exchange(0, std::memory_order_relaxed),
+              g_resolve_pairs[1].exchange(0, std::memory_order_relaxed),
+              g_resolve_pairs[2].exchange(0, std::memory_order_relaxed));
   if (PushConstantsOn()) {
     REXLOG_INFO("[renut] pushed constants (fnxf_xiii_deko3d_push_constants): {} draws, {:.1f} KB of float constants and "
                 "{:.1f} KB of shared constants pushed{}",
@@ -960,6 +1246,12 @@ void StatsRenderThreadFrame(double busy_ms) {
     std::lock_guard lock(g_stats.mutex);
     ++g_stats.total.render_frames;
     g_stats.total.render_ms += busy_ms;
+    if (FrameTimesOn())
+      AddFrameTime(g_frame_times.render, busy_ms);
+    if (g_ab.frame > 3) {
+      ++g_ab.renders;
+      g_ab.render_ms += busy_ms;
+    }
     ++g_stats.halves[g_stats.half].render_frames;
     g_stats.halves[g_stats.half].render_ms += busy_ms;
     target = AbTargetLocked();
@@ -976,6 +1268,13 @@ void StatsGpuFrame(double ms) {
   std::lock_guard lock(g_stats.mutex);
   ++g_stats.total.gpu_frames;
   g_stats.total.gpu_ms += ms;
+  if (FrameTimesOn())
+    AddFrameTime(g_frame_times.gpu, ms);
+  if (g_ab.frame > 7) {  // (a frame's GPU time comes a few frames after it)
+    ++g_ab.gpus;
+    g_ab.gpu_ms += ms;
+    g_ab.gpu_slow += ms > 33.34;
+  }
   ++g_stats.halves[g_stats.half].gpu_frames;
   g_stats.halves[g_stats.half].gpu_ms += ms;
 }
@@ -1112,6 +1411,11 @@ void CountHandOver(int what) {
 
 void CountLazyWords(int what) {
   g_words_lazy[what].fetch_add(1, std::memory_order_relaxed);
+}
+
+void CountResolvePair(int what) { g_resolve_pairs[what].fetch_add(1, std::memory_order_relaxed); }
+void CountShadowWordsDirect() {
+  g_shadow_words_direct.fetch_add(1, std::memory_order_relaxed);
 }
 
 void CountSkippedResolve(bool depth) {
@@ -1433,12 +1737,19 @@ static bool FrameDumpComboPressed() {
 // watchdog's dump, which fires only when frames stop): for a game stuck while it still draws (a battle's results that
 // never come). The file stall_dump_now next to the executable (written over sys-botbase; removed), or L + R + ZL + ZR
 // pressed together on any controller. Looked for once a second, always (one stat a second).
+// perf/exact-cpu (2026-12-29): the file only when asked for (fnxf_xiii_diag_stall_file). The stat is one of the SD card, on
+// the render thread, in the middle of a frame: 5 to 10 ms once a second, and 30 to 162 ms when the card was busy (2 to 5
+// times a run in 8 runs of 8 on the console: "[vsync] parts: ... stream frame start"). The buttons always, as before.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_diag_stall_file, false, "Game/Diagnostics",
+                    "Look once a second for the file stall_dump_now next to the executable (every thread's stack, then into "
+                    "log/rex_stall.log). Each look stops the render thread for 5 ms or more; L + R + ZL + ZR does the same "
+                    "without it");
 extern "C" void RexStallDumpNote(const char *note);
 static void StallDumpOnRequest() {
   static auto last_look = std::chrono::steady_clock::time_point{};
   const auto now = std::chrono::steady_clock::now();
   bool go = false;
-  if (now - last_look >= std::chrono::seconds(1)) {
+  if (REXCVAR_GET(fnxf_xiii_diag_stall_file) && now - last_look >= std::chrono::seconds(1)) {
     last_look = now;
     std::error_code ec;
     const std::filesystem::path trigger = NextToExecutable("stall_dump_now");
@@ -1807,9 +2118,13 @@ void LatchTuning() {
   g_latched.resolve_skip = REXCVAR_GET(fnxf_xiii_renut_resolve_skip);
   g_latched.depth_words_lazy = REXCVAR_GET(fnxf_xiii_renut_depth_words_lazy);
   g_latched.depth_handover = REXCVAR_GET(fnxf_xiii_deko3d_depth_handover);
+  g_latched.shadow_words_direct = REXCVAR_GET(fnxf_xiii_deko3d_shadow_words_direct);
+  g_latched.present_copy = REXCVAR_GET(fnxf_xiii_deko3d_present_copy);
+  g_latched.resolve_pairs = REXCVAR_GET(fnxf_xiii_deko3d_resolve_pairs);
   g_latched.depth24 = REXCVAR_GET(fnxf_xiii_deko3d_depth24);
   g_latched.push_constants = REXCVAR_GET(fnxf_xiii_deko3d_push_constants);
   g_latched.kick_submit = REXCVAR_GET(fnxf_xiii_deko3d_kick_submit);
+  g_latched.soft_kicks = REXCVAR_GET(fnxf_xiii_deko3d_soft_kicks);
   g_latched.late_input = REXCVAR_GET(fnxf_xiii_late_input);
   g_latched.ring_cleaner = REXCVAR_GET(fnxf_xiii_deko3d_ring_cleaner);
   g_latched.push_constants_verify = REXCVAR_GET(fnxf_xiii_deko3d_push_constants_verify);

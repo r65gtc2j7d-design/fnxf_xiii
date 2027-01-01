@@ -35,6 +35,11 @@ namespace os::switch_cpu_profiler
     void SetSlowFrameThreshold(uint32_t milliseconds);
     // fnxf_xiii (2026-10-25, fnxf_xiii_profile_inclusive): the main thread's call chains, by caller ("inclusive main").
     void SetInclusive(bool on);
+    // perf/exact-cpu (2026-12-29, fnxf_xiii_diag_job_peak): the main thread's call chains, every 0.5 ms, while it runs a
+    // watched job; written to the log ("job peak" lines) only when the job lasted longer than its limit.
+    void SetJobPeaks(bool on);
+    void JobPeakBegin();
+    void JobPeakEnd(uint32_t function, uint64_t limitNs);
     // fnxf_xiii (2026-10-24): the calling thread (the renderer's render thread) is sampled through the same slow frames as
     // the game thread, every sample running or waiting, and reported as "thread <name> in slow frames".
     void MarkSlowFrameCompanion(const char* name);

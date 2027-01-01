@@ -87,6 +87,10 @@ REXCVAR_DEFINE_INT32(audio_xma_in_worker, REX_XMA_IN_WORKER_BY_DEFAULT, "Audio",
 // do this, it's likely they are either passing the context to XAudio or
 // using the XMA* functions.
 
+#if defined(__SWITCH__)
+extern "C" void ThreadSmallBlocks() __attribute__((weak));  // the app's allocator (nx_shaders/thread_alloc.cpp)
+#endif
+
 namespace rex::system {
 void ReportLongGuestWaits();
 }
@@ -182,6 +186,10 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   assert_not_null(work_event_);
   worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state, 128 * 1024, 0, [this]() {
+#if defined(__SWITCH__)
+        if (ThreadSmallBlocks)  // perf/exact-cpu (2026-12-31): FFmpeg makes and frees the same small blocks at every frame of sound
+          ThreadSmallBlocks();
+#endif
         WorkerThreadMain();
         return 0;
       }));

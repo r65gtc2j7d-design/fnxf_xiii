@@ -425,6 +425,15 @@ inline uint32_t CriticalSectionOwner(PPCContext& ctx, uint8_t* base) {
 }
 }  // namespace
 
+#if REX_PLATFORM_SWITCH
+}  // namespace rex::kernel::xboxkrnl
+namespace rex::system {
+uint32_t RexMainCoreLoanBegin(uint32_t waiter, uint32_t owner);
+void RexMainCoreLoanEnd(uint32_t loan);
+}  // namespace rex::system
+namespace rex::kernel::xboxkrnl {
+#endif
+
 // default_spin: the tries for a section initialised without a spin count (kernel_critsec_spin).
 static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin) {
   REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
@@ -460,7 +469,14 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
   if (rex::thread::atomic_inc(&cs->lock_count) != 0) {
     // Create a full waiter.
     REX_SYS_COUNT(rex::syscount::kCritSecWait, 1);
+#if REX_PLATFORM_SWITCH
+    // perf/exact-cpu (2026-12-29): switch_main_core_loan (system/xthread.cpp).
+    const uint32_t loan = rex::system::RexMainCoreLoanBegin(cur_thread, cs->owning_thread);
+#endif
     xeKeWaitForSingleObject(reinterpret_cast<void*>(cs), 8, 0, 0, nullptr);
+#if REX_PLATFORM_SWITCH
+    rex::system::RexMainCoreLoanEnd(loan);
+#endif
   }
 
   assert_true(cs->owning_thread == 0);

@@ -116,7 +116,7 @@ struct VideoState {
   // taken in the slot's frame, the list ended at the last kick and not yet submitted (with the cleaner's ticket for
   // its memory), and the draws recorded into the open list.
   static constexpr uint32_t kKickLists = 6;  // fnxf_xiii (2026-11-05): pieces of a frame (progressive submit)
-  std::unique_ptr<plume::RenderCommandList> kick_lists[kFramesInFlight][kKickLists];
+  std::unique_ptr<plume::RenderCommandList> kick_lists[kFramesInFlight][kKickLists + 1];  // the last: SubmitForPresentLocked's
   plume::RenderCommandList *slot_list[kFramesInFlight] = {};
   uint32_t kick_lists_used[kFramesInFlight] = {};
   plume::RenderCommandList *pending_list = nullptr;
@@ -128,6 +128,7 @@ struct VideoState {
   // piece size).
   uint32_t frame_draws = 0, frame_draws_sent = 0, frame_kicks = 0, frame_pieces = 0, last_frame_draws = 0;
   uint64_t frame_submit_ns = 0;
+  uint64_t frame_first_ns = 0;  // perf/exact-cpu (2026-12-29): when the frame's first piece went out (0: not yet)
   // Bumped each time a command list begins; bound state cached against an
   // older value has to be set again.
   uint64_t list_generation = 0;
@@ -170,6 +171,9 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> present_vs;
   std::unique_ptr<plume::RenderShader> present_ps;
   std::unique_ptr<plume::RenderPipeline> present_pipeline;
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_present_copy): the scan-out of a frame no ramp or gamma changes. deko3d only.
+  std::unique_ptr<plume::RenderShader> present_copy_ps;
+  std::unique_ptr<plume::RenderPipeline> present_copy_pipeline;
   // fnxf_xiii (2026-11-07): the scan-out with Lanczos-2 or FSR 1's EASU (the boot menu's Upscaler), when it upscales
   // (a 1280x720 scene to a 1920x1080 output); optional.
   std::unique_ptr<plume::RenderShader> present_lanczos_ps, present_easu_ps;
@@ -182,10 +186,14 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> depth_resolve_ps[2];
   std::unique_ptr<plume::RenderShader> resolve_copy_ps;  // fnxf_xiii (2026-10-18): DrawResolveCopy
   std::unique_ptr<plume::RenderShader> resolve_copy_ms_ps;  // fnxf_xiii: DrawResolveCopy of one sample
+  std::unique_ptr<plume::RenderShader> resolve_pair_ps;  // perf/exact-cpu (fnxf_xiii_deko3d_resolve_pairs): of samples 0 and 1
   // fnxf_xiii (2026-10-25, fnxf_xiii_renut_upscale_filter): Renut's upscalers, the pixel shader of the game's upscale draw
   // instead of the game's (draw.cpp): Lanczos-2 (shaders/deko3d/lanczos2_ps.glsl) and the fit of the game's filter
   // (upscale_l15_ps.glsl). deko3d only; nullptr elsewhere.
   std::unique_ptr<plume::RenderShader> lanczos2_ps;
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_lanczos_table).
+  std::unique_ptr<plume::RenderShader> lanczos2_table_ps, lanczos_table_ps;
+  std::unique_ptr<plume::RenderPipeline> lanczos_table_pipeline;
   std::unique_ptr<plume::RenderShader> upscale_l15_ps;
   std::unique_ptr<plume::RenderShader> fsr1_easu_ps;
   std::unique_ptr<plume::RenderShader> upscale_bilinear_ps;  // fnxf_xiii (2026-10-25): plain bilinear (filter 4)  // fnxf_xiii (2026-10-25): FSR 1's EASU (filter 3)
@@ -193,6 +201,14 @@ struct VideoState {
   std::unique_ptr<plume::RenderPipeline> depth_resolve_pipeline[2];
   // fnxf_xiii (2026-10-19, fnxf_xiii_renut_depth_words_lazy): the same with the words target's writes masked off.
   std::unique_ptr<plume::RenderPipeline> depth_resolve_float_pipeline[2];
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): a depth target's words alone, into an 8_8_8_8 target
+  // (draw.cpp DrawDepthIntoLocked), and its depth alone, into a float one (resolve_copy_ps: the value loaded). deko3d
+  // only; null elsewhere, and then both go the usual way.
+  std::unique_ptr<plume::RenderShader> depth_words_ps, gather_check_ps;
+  std::unique_ptr<plume::RenderPipeline> gather_check_pipeline;  // perf/exact-cpu (2026-12-31, fnxf_xiii_diag_shadow_words_verify)
+  std::unique_ptr<plume::RenderPipeline> depth_words_pipeline;
+  std::unique_ptr<plume::RenderPipeline> depth_float_pipeline;
+  std::unique_ptr<plume::RenderPipeline> words_copy_pipeline;  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_words_view)
   // Host mip levels of scaled resolve destinations (textures.cpp); null when
   // it failed to build, which leaves them single-level.
   std::unique_ptr<plume::RenderShader> texture_mip_ps;
@@ -316,6 +332,13 @@ public:
   // fills are done (QueueKickFlush): the upload ring written so far goes to the cleaner, the list ended at the last
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
   static void KickLocked();
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation): everything recorded so far goes to the GPU and the frame goes on
+  // in another list, so that an image can be presented and the next one drawn. False: the list stays open.
+  static bool SubmitForPresentLocked();
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks): after a resolve; the list ends and goes out as at a kick, if
+  // nothing its draws read is still to be read. SoftKickReport: the 10 s [softkick] line's text (empty: off).
+  static void SoftKickLocked();
+  static std::string SoftKickReport();
   static void NoteDrawLocked();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();

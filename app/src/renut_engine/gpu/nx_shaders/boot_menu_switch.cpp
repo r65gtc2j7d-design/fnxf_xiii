@@ -57,7 +57,9 @@
 #include <cstdio>
 #include <ctime>
 #include <cstdlib>
+#include <atomic>
 #include <cctype>
+#include <mutex>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -65,18 +67,23 @@
 #include <switch.h>
 
 #include <rex/cvar.h>
+#include <rex/input/switch/switch_input_driver.h>  // perf/exact-cpu (2026-12-31): g_pad_filter
 #include <rex/logging.h>
 #include <rex/system/flags.h>  // user_language
 #include <rex/ui/switch_saltynx.h>  // fnxf_xiii (2026-11-07): Reverse-NX's mode (BaseMode)
 
 #include "renut_engine/console_mode.h"  // fnxf_xiii (2026-12-02): both modes' pages for the run
+#include "renut_engine/frame_interval.h"  // perf/exact-cpu (2026-12-31): kForty
 #include "renut_engine/gpu/fnxf_xiii_renut_tuning.h"  // NextToExecutable
 #include "renut_engine/gpu/nx_shaders/early_exit.h"
 #include "renut_engine/gpu/nx_shaders/prepass_screen.h"
+#include "renut_engine/gpu/nx_shaders/settings_menu.h"  // perf/exact-cpu (2026-12-31)
 #include "cpu/fnxf_xiii_lang_pack.h"  // fnxf_xiii (2026-10-25): language packs
 #include <toml++/toml.hpp>  // fnxf_xiii (2026-10-28): the achievement lists
 
 REXCVAR_DECLARE(int32_t, fnxf_xiii_frame_interval);        // renut_engine/frame_interval.cpp
+REXCVAR_DECLARE(int32_t, fnxf_xiii_frame_generation);       // render/fgen.cpp (perf/exact-cpu, 2026-12-31)
+REXCVAR_DECLARE(bool, fnxf_xiii_frame_generation_ready);    // render/fgen.cpp
 REXCVAR_DECLARE(bool, fnxf_xiii_render_720p);              // cpu/fnxf_xiii_render_resolution.cpp
 REXCVAR_DECLARE(bool, fnxf_xiii_diag_msaa_off);
 REXCVAR_DECLARE(int32_t, fnxf_xiii_msaa_samples);  // render/surfaces.cpp (2026-11-06)            // render/surfaces.cpp
@@ -104,7 +111,7 @@ namespace {
 
 // fnxf_xiii (2026-11-07): the graphics settings of one console mode (the Handheld and Docked settings pages).
 struct Profile {
-  int interval = 2;   // 1-4
+  int interval = 2;   // 1-4; frame_interval::kForty (5): 40 fps
   int resolution = 0; // kResolutions: 0 = 1024x576, 1 = 1280x720, 2 = 1600x900, 3 = 1920x1080
   // fnxf_xiii (2026-11-07): dynamic resolution (fnxf_xiii_drs): 0 off, else its lowest height in percent of the
   // Resolution's (fnxf_xiii_drs_min; kDynresChoices). 2026-11-08: the player picks the lowest. 2026-11-09: off by
@@ -121,6 +128,8 @@ struct Settings {
   int aa = 1;         // 0 off, 1 MSAA 2x, 2 MSAA 4x, 3 MSAA 8x, 4 FSR 3.1 (kAaFsr3)
   // 1 Lanczos (the default), 2 FSR 1: each where the picture is enlarged, bilinear where it is reduced or kept
   // (render/draw.cpp). 2026-11-08: no Bilinear choice any more (a file's "bilinear" reads as Lanczos).
+  int framegen = 0;  // perf/exact-cpu (2026-12-31): fnxf_xiii_frame_generation: 0 off, 1 light
+  bool framegen_ready = false;  // chosen at a start once: the starts keep its shaders, and the menu in play has its row
   int upscaler = 1;
 };
 constexpr int kShared = 2;  // the Shared graphics settings page (after kHandheld and kDocked)
@@ -136,6 +145,8 @@ constexpr Language kLanguages[] = {
     {"spanish", "Espa\xC3\xB1" "ol", 5}, {"italian", "Italiano", 6},
 };
 constexpr int kLanguageCount = int(sizeof(kLanguages) / sizeof(kLanguages[0]));
+constexpr const char *kFramegenKeys[] = {"off", "light"};
+constexpr int kFramegenCount = 2;
 constexpr const char *kResolutions[] = {"1024x576", "1280x720", "1600x900", "1920x1080"};
 constexpr int32_t kResolutionHeights[] = {576, 720, 900, 1080};  // fnxf_xiii_render_height
 // fnxf_xiii (2026-11-07): above 1280x720 with the game's EDRAM tiling and, at 1920x1080, its render target pool made
@@ -547,6 +558,16 @@ bool Load(Settings &s) {
         prefixed = true;
       }
     }
+    if (key == "framegen") {
+      // ("full", version 39's: it did not hold the game's 30 images a second; the light one.)
+      s.framegen = value == "full" ? 1 : IndexOf(kFramegenKeys, kFramegenCount, value, 0);
+      s.framegen_ready |= s.framegen != 0;
+      continue;
+    }
+    if (key == "framegen_ready") {
+      s.framegen_ready |= value == "yes";
+      continue;
+    }
     if (key == "aa") {
       const int aa = value == "smaa" ? 1 : IndexOf(kAaKeys, kAaCount, value, -1);  // "smaa": the removed option (MSAA 2x)
       if (aa < 0) {
@@ -572,7 +593,7 @@ bool Load(Settings &s) {
     for (int m = first; m <= last; m++) {
       Profile &p = s.mode[m];
       if (key == "interval") {
-        p.interval = std::clamp(std::atoi(value.c_str()), 1, 4);
+        p.interval = std::clamp(std::atoi(value.c_str()), 1, fnxf_xiii::frame_interval::kForty);
       } else if (key == "resolution") {
         p.resolution = IndexOf(kResolutions, kResolutionCount, value, 0);
       } else if (key == "dynres") {
@@ -611,7 +632,8 @@ void Save(const Settings &s) {
                "# menu again; delete this file to see it at the next start.\n"
                "language = %s\n",
                g_choices[s.language].key.c_str());
-  std::fprintf(f, "aa = %s\nupscaler = %s\n", kAaKeys[s.aa], kUpscalerKeys[s.upscaler]);  // fnxf_xiii (2026-12-02): shared
+  std::fprintf(f, "aa = %s\nupscaler = %s\nframegen = %s\nframegen_ready = %s\n", kAaKeys[s.aa],
+               kUpscalerKeys[s.upscaler], kFramegenKeys[s.framegen], s.framegen_ready || s.framegen ? "yes" : "no");  // fnxf_xiii (2026-12-02): shared
   for (int m = 0; m < 2; m++) {
     const Profile &p = s.mode[m];
     const char *k = kModeKeys[m];
@@ -649,6 +671,13 @@ bool DockedNow() {
 // fnxf_xiii (2026-12-02): one anti-aliasing for both modes now (the Shared page): 1 with FSR 3.1, 2 without, never 3.
 int g_fsr3_modes = -1;
 
+// fnxf_xiii_renut_upscale_filter for the settings: see Apply.
+int32_t UpscaleFilterOf(const Settings &settings) {
+  const bool usable = UpscalerUsable(settings.aa, settings.mode[kHandheld], kHandheld) ||
+                      UpscalerUsable(settings.aa, settings.mode[kDocked], kDocked);
+  return !usable ? 4 : settings.upscaler == 2 ? 3 : 1;
+}
+
 void Apply(const Settings &settings) {
   g_fsr3_modes = settings.aa == kAaFsr3 ? 1 : 2;
   const int aa = settings.aa;
@@ -673,8 +702,10 @@ void Apply(const Settings &settings) {
   // nothing is enlarged the draws take the bilinear shader by their own sizes).
   const bool usable = UpscalerUsable(aa, settings.mode[kHandheld], kHandheld) ||
                       UpscalerUsable(aa, settings.mode[kDocked], kDocked);
-  const int32_t filter = !usable ? 4 : settings.upscaler == 2 ? 3 : 1;
+  const int32_t filter = UpscaleFilterOf(settings);
   REXCVAR_SET(fnxf_xiii_renut_upscale_filter, filter);
+  REXCVAR_SET(fnxf_xiii_frame_generation, int32_t(settings.framegen));  // perf/exact-cpu (2026-12-31): render/fgen.cpp
+  REXCVAR_SET(fnxf_xiii_frame_generation_ready, settings.framegen_ready || settings.framegen != 0);
   REXCVAR_SET(fnxf_xiii_drs, int32_t(s.dynres != 0));  // fnxf_xiii (2026-11-07): render/dynamic_resolution.cpp
   if (s.dynres)
     REXCVAR_SET(fnxf_xiii_drs_min, int32_t(s.dynres));  // fnxf_xiii (2026-11-08): the lowest height the player chose
@@ -863,19 +894,87 @@ std::string UnlockDate(uint64_t filetime, const char *format) {
 
 std::string IntervalText(const Strings &t, int n) {
   char text[96];
-  std::snprintf(text, sizeof(text), t.interval_value, n, 60 / n);
-  return text;
+  const bool forty = n == fnxf_xiii::frame_interval::kForty;
+  std::snprintf(text, sizeof(text), t.interval_value, forty ? 1 : n, forty ? 40 : 60 / n);
+  std::string out = text;
+  if (const size_t at = out.find('1'); forty && at != std::string::npos)
+    out.insert(at + 1, ".5");
+  return out;
 }
+
+// perf/exact-cpu (2026-12-31): the menu in play's texts, and the 40 fps interval's note.
+struct GameText {
+  const char *title, *rate, *note_rate, *footer, *note_40, *framegen, *on, *note_framegen;
+};
+constexpr GameText kGameTexts[] = {
+    {"Settings", "Frames per second",
+     "How many images the game computes each second. 30 is the steadiest; more only holds where the scene allows it.",
+     "Up / Down: choose    Left / Right: change    B: close and save\nThe game goes on behind this menu.",
+     "40 fps on a 60 Hz screen: images are shown for 1 and 2 refreshes in turn, smoother than 30 but not perfectly even.",
+     "Frame generation", "On",
+     "Shows a computed image between two of the game's: 60 a second for 30 computed, in 1280x720 at 30 fps. The controls answer slightly later."},
+    {"Einstellungen", "Bilder pro Sekunde",
+     "So viele Bilder berechnet das Spiel pro Sekunde. 30 ist am stabilsten; mehr hält nur, wo die Szene es zulässt.",
+     "Hoch / Runter: wählen    Links / Rechts: ändern    B: schließen und speichern\nDas Spiel läuft hinter diesem Menü weiter.",
+     "40 fps auf einem 60-Hz-Bildschirm: Bilder stehen abwechselnd 1 und 2 Aktualisierungen lang, flüssiger als 30, aber nicht ganz gleichmäßig.",
+     "Zwischenbilder", "An",
+     "Zeigt ein berechnetes Bild zwischen zwei Bildern des Spiels: 60 pro Sekunde bei 30 berechneten, in 1280x720 mit 30 fps. Die Steuerung reagiert etwas später."},
+    {"Réglages", "Images par seconde",
+     "Nombre d'images calculées par le jeu chaque seconde. 30 est le plus stable ; au-dessus, cela ne tient que si la scène le permet.",
+     "Haut / Bas : choisir    Gauche / Droite : changer    B : fermer et enregistrer\nLe jeu continue derrière ce menu.",
+     "40 FPS sur un écran 60 Hz : chaque image reste 1 puis 2 rafraîchissements, plus fluide que 30 mais pas parfaitement régulier.",
+     "Génération d'images", "Activée",
+     "Affiche une image calculée entre deux images du jeu : 60 par seconde pour 30 calculées, en 1280x720 à 30 FPS. Les commandes répondent un peu plus tard."},
+    {"Ajustes", "Imágenes por segundo",
+     "Imágenes que el juego calcula cada segundo. 30 es lo más estable; más solo se mantiene donde la escena lo permite.",
+     "Arriba / Abajo: elegir    Izquierda / Derecha: cambiar    B: cerrar y guardar\nEl juego sigue detrás de este menú.",
+     "40 fps en una pantalla de 60 Hz: cada imagen dura 1 y 2 refrescos por turnos, más fluido que 30 pero no del todo regular.",
+     "Generación de imágenes", "Activada",
+     "Muestra una imagen calculada entre dos del juego: 60 por segundo con 30 calculadas, en 1280x720 a 30 fps. Los controles responden un poco más tarde."},
+    {"Impostazioni", "Immagini al secondo",
+     "Immagini calcolate dal gioco ogni secondo. 30 è il valore più stabile; di più regge solo dove la scena lo permette.",
+     "Su / Giù: scegli    Sinistra / Destra: cambia    B: chiudi e salva\nIl gioco continua dietro questo menù.",
+     "40 fps su uno schermo a 60 Hz: ogni immagine dura 1 e 2 aggiornamenti a turno, più fluido di 30 ma non del tutto regolare.",
+     "Generazione di immagini", "Attiva",
+     "Mostra un'immagine calcolata tra due del gioco: 60 al secondo per 30 calcolate, in 1280x720 a 30 fps. I comandi rispondono un po' più tardi."},
+};
+static_assert(sizeof(kGameTexts) / sizeof(kGameTexts[0]) == sizeof(kLanguages) / sizeof(kLanguages[0]));
 
 enum Row { kRowLanguage, kRowHandheld, kRowDocked, kRowShared, kRowAchievements, kRowReset, kRowStart, kRowCount };
 // fnxf_xiii (2026-11-07): the rows of a mode's settings page.
 // fnxf_xiii (2026-12-02): a mode's page has Frame interval, Resolution and Dynamic resolution; the Shared page
 // (kShared) Anti-aliasing and Upscaler.
-enum SubRow { kSubInterval, kSubResolution, kSubAa, kSubUpscaler, kSubDynres };
+enum SubRow { kSubInterval, kSubResolution, kSubAa, kSubUpscaler, kSubDynres, kSubFramegen };
 constexpr SubRow kModeRows[] = {kSubInterval, kSubResolution, kSubDynres};
-constexpr SubRow kSharedRows[] = {kSubAa, kSubUpscaler};
-int SubRowCount(int sub) { return sub == kShared ? 2 : 3; }
+constexpr SubRow kSharedRows[] = {kSubAa, kSubUpscaler, kSubFramegen};
+int SubRowCount(int) { return 3; }
 SubRow SubRowAt(int sub, int index) { return sub == kShared ? kSharedRows[index] : kModeRows[index]; }
+
+// A row's choice changed by a step (Left -1, Right 1); 'p' the mode's page (a mode's rows only).
+void ChangeSetting(Settings &s, Profile &p, SubRow row, int step) {
+  switch (row) {
+  case kSubInterval: {
+    constexpr int kOrder[] = {1, fnxf_xiii::frame_interval::kForty, 2, 3, 4};  // 60, 40, 30, 20, 15 fps
+    const int at = int(std::find(kOrder, kOrder + 5, p.interval) - kOrder);
+    p.interval = kOrder[(at + 5 + step) % 5];
+    break;
+  }
+  case kSubResolution:
+    p.resolution = (std::min(p.resolution, kResolutionMenuCount - 1) + kResolutionMenuCount + step) % kResolutionMenuCount;
+    break;
+  case kSubFramegen: s.framegen = (s.framegen + kFramegenCount + step) % kFramegenCount; break;
+  case kSubAa: s.aa = (s.aa + kAaCount + step) % kAaCount; break;
+  case kSubUpscaler:
+    // fnxf_xiii (2026-12-02): for both modes: changed whatever one mode's resolution makes of it (it is used
+    // where the picture is enlarged); not with FSR 3.1, which upscales itself.
+    if (s.aa != kAaFsr3)
+      s.upscaler = s.upscaler == 2 ? 1 : 2;  // fnxf_xiii (2026-11-08): Lanczos or FSR 1
+    break;
+  case kSubDynres:  // fnxf_xiii (2026-11-07; the lowest height since 2026-11-08)
+    p.dynres = kDynresChoices[(DynresIndex(p.dynres) + kDynresCount + step) % kDynresCount];
+    break;
+  }
+}
 
 // Returns false when the software was closed from HOME.
 bool ShowMenu(Settings &s, PadState &pad) {
@@ -954,22 +1053,7 @@ bool ShowMenu(Settings &s, PadState &pad) {
           sub_selected = (sub_selected + 1) % n;
         const int step = (down & HidNpadButton_AnyRight) ? 1 : (down & HidNpadButton_AnyLeft) ? -1 : 0;
         if (step) {
-          switch (SubRowAt(sub, sub_selected)) {
-          case kSubInterval: p.interval = (p.interval - 1 + 4 + step) % 4 + 1; break;
-          case kSubResolution: p.resolution = (std::min(p.resolution, kResolutionMenuCount - 1) + kResolutionMenuCount + step) %
-                                             kResolutionMenuCount; break;
-          case kSubAa: s.aa = (s.aa + kAaCount + step) % kAaCount; break;
-          case kSubUpscaler:
-            // fnxf_xiii (2026-12-02): for both modes: changed whatever one mode's resolution makes of it (it is used
-            // where the picture is enlarged); not with FSR 3.1, which upscales itself.
-            if (s.aa != kAaFsr3)
-              s.upscaler = s.upscaler == 2 ? 1 : 2;  // fnxf_xiii (2026-11-08): Lanczos or FSR 1
-            break;
-          case kSubDynres:  // fnxf_xiii (2026-11-07; the lowest height since 2026-11-08)
-            p.dynres = kDynresChoices[(DynresIndex(p.dynres) + kDynresCount + step) % kDynresCount];
-            break;
-          default: break;
-          }
+          ChangeSetting(s, p, SubRowAt(sub, sub_selected), step);
         }
         if (down & HidNpadButton_B)
           sub = -1;
@@ -1062,6 +1146,8 @@ bool ShowMenu(Settings &s, PadState &pad) {
           m.rows.push_back({t.aa, s.aa == 0 ? t.off : kAa[s.aa], true});
           m.rows.push_back({t.upscaler, s.aa == kAaFsr3 ? kAa[kAaFsr3] : kUpscalers[s.upscaler == 2 ? 2 : 1],
                             s.aa != kAaFsr3});
+          const GameText &x = kGameTexts[g_choices[s.language].base];
+          m.rows.push_back({x.framegen, s.framegen ? x.on : t.off, true});
         } else {
           const Profile &p = s.mode[sub];
           m.title = sub == kDocked ? t.docked : t.handheld;
@@ -1072,7 +1158,10 @@ bool ShowMenu(Settings &s, PadState &pad) {
         }
         m.selected = sub_selected;
         switch (SubRowAt(sub, sub_selected)) {
-        case kSubInterval: m.note = t.note_interval; break;
+        case kSubFramegen: m.note = kGameTexts[g_choices[s.language].base].note_framegen; break;
+        case kSubInterval:
+          m.note = s.mode[sub == kShared ? kHandheld : sub].interval == fnxf_xiii::frame_interval::kForty ? kGameTexts[g_choices[s.language].base].note_40 : t.note_interval;
+          break;
         case kSubResolution: {
           const Profile &p = s.mode[sub];
           m.note = p.resolution == 3 ? t.note_res_1080 : p.resolution == 2 ? t.note_res_900
@@ -1287,6 +1376,172 @@ static int SystemLanguageChoice() {
   return found;
 }
 
+// perf/exact-cpu (2026-12-31): settings_menu.h, the settings while the game runs.
+namespace {
+
+struct GameMenu {
+  std::mutex mutex;
+  bool known = false;       // the boot menu's settings were applied
+  Settings run, now;        // the run's (Apply's) and the menu's
+  int selected = 0;         // of GameRowsLocked's
+  uint64_t last = 0;        // the buttons at the last read
+  uint64_t held_since = 0, last_repeat = 0, held_dirs = 0;
+  bool swallow = false;     // closed with a button still held: the game sees nothing until it is let go
+  uint32_t count = 0;
+};
+GameMenu g_menu;
+std::atomic<uint32_t> g_menu_version{0};
+
+void GameMenuRemember(const Settings &s) {
+  std::lock_guard lock(g_menu.mutex);
+  g_menu.run = g_menu.now = s;
+  g_menu.known = true;
+}
+
+int GameMenuMode() { return fnxf_xiii::console_mode::Docked() ? kDocked : kHandheld; }
+
+// The rows: only what changes at once and does something in this mode at the run's resolution (the rest is in the boot menu).
+int GameRowsLocked(SubRow (&rows)[3]) {
+  const int mode = GameMenuMode();
+  int n = 0;
+  rows[n++] = kSubInterval;
+  // (It needs the picture at the output's size, and its shaders: chosen once in the boot menu.)
+  const Settings &r = g_menu.run;
+  if ((r.framegen_ready || r.framegen) && mode == kHandheld && r.mode[mode].resolution == 1 && !r.mode[mode].dynres)
+    rows[n++] = kSubFramegen;
+  if (UpscalerUsable(g_menu.run.aa, g_menu.run.mode[mode], mode))
+    rows[n++] = kSubUpscaler;
+  g_menu.selected = std::min(g_menu.selected, n - 1);
+  return n;
+}
+
+// What applies at once.
+void GameMenuApplyLocked() {
+  Settings &s = g_menu.now;
+  const Settings &r = g_menu.run;
+  if (!REXCVAR_GET(fnxf_xiii_diag_game_frame_lock)) {
+    for (int m = 0; m < 2; ++m)
+      fnxf_xiii::console_mode::SetInterval(m == kDocked, s.mode[m].interval);
+    REXCVAR_SET(fnxf_xiii_frame_interval, int32_t(s.mode[GameMenuMode()].interval));
+  }
+  Settings live = r;  // the run's resolutions with the upscaler chosen now
+  live.upscaler = s.upscaler;
+  REXCVAR_SET(fnxf_xiii_renut_upscale_filter, UpscaleFilterOf(live));
+  if (r.framegen_ready || r.framegen)
+    REXCVAR_SET(fnxf_xiii_frame_generation, int32_t(s.framegen));
+}
+
+}  // namespace
+
+uint32_t GameMenuVersion() { return g_menu_version.load(std::memory_order_acquire); }
+
+uint32_t GameMenuContent(MenuText &m) {
+  std::lock_guard lock(g_menu.mutex);
+  const Settings &s = g_menu.now;
+  const Choice &c = g_choices[size_t(s.language)];
+  const Strings &t = c.strings;
+  const GameText &x = kGameTexts[c.base];  // the language chosen for the game (a pack's: its base)
+  const int interval = s.mode[GameMenuMode()].interval;
+  const bool forty = interval == fnxf_xiii::frame_interval::kForty;
+  SubRow rows[3];
+  const int n = GameRowsLocked(rows);
+  m = MenuText();
+  m.title = x.title;
+  for (int i = 0; i < n; ++i) {
+    if (rows[i] == kSubInterval)
+      m.rows.push_back({x.rate, std::to_string(forty ? 40 : 60 / interval), true});
+    else if (rows[i] == kSubFramegen)
+      m.rows.push_back({x.framegen, s.framegen ? x.on : t.off, true});
+    else
+      m.rows.push_back({t.upscaler, kUpscalers[s.upscaler == 2 ? 2 : 1], true});
+  }
+  m.selected = g_menu.selected;
+  m.note = rows[g_menu.selected] == kSubInterval ? (forty ? x.note_40 : x.note_rate)
+           : rows[g_menu.selected] == kSubFramegen ? x.note_framegen
+           : s.upscaler == 2 ? t.note_up_fsr1 : t.note_up_lanczos;
+  m.footer = x.footer;
+  return g_menu_version.load(std::memory_order_acquire);
+}
+
+bool GameMenuPad(uint64_t held, int32_t left_x, int32_t left_y) {
+  constexpr uint64_t kToggle = HidNpadButton_StickL | HidNpadButton_StickR;
+  constexpr uint64_t kDirs = HidNpadButton_AnyUp | HidNpadButton_AnyDown | HidNpadButton_AnyLeft | HidNpadButton_AnyRight;
+  // Closed and nothing to swallow, the usual case: the two clicks are all it looks for.
+  static std::atomic<bool> busy{false};
+  if (!busy.load(std::memory_order_acquire) && (held & kToggle) != kToggle) [[likely]]
+    return false;
+  std::lock_guard lock(g_menu.mutex);
+  GameMenu &g = g_menu;
+  if (!g.known)
+    return false;
+  constexpr int32_t kTilt = 0x5000;
+  held |= left_y > kTilt ? uint64_t(HidNpadButton_StickLUp) : left_y < -kTilt ? uint64_t(HidNpadButton_StickLDown) : 0;
+  held |= left_x > kTilt ? uint64_t(HidNpadButton_StickLRight) : left_x < -kTilt ? uint64_t(HidNpadButton_StickLLeft) : 0;
+  const bool open = g_menu_version.load(std::memory_order_relaxed) != 0;
+  if (!open && g.swallow) {
+    g.last = held;
+    g.swallow = held != 0;
+    busy.store(g.swallow, std::memory_order_release);
+    return true;
+  }
+  uint64_t down = held & ~g.last;
+  const bool toggle = (held & kToggle) == kToggle && (g.last & kToggle) != kToggle;
+  g.last = held;
+  auto draw = [&] {
+    if (!++g.count)
+      ++g.count;
+    g_menu_version.store(g.count, std::memory_order_release);
+  };
+  if (!open) {
+    if (!toggle) {
+      g.last = 0;
+      return false;
+    }
+    busy.store(true, std::memory_order_release);
+    g.held_dirs = 0;
+    draw();
+    REXLOG_INFO("[game menu] opened");
+    return true;
+  }
+  if (toggle || (down & HidNpadButton_B)) {
+    Save(g.now);
+    g.swallow = true;
+    g_menu_version.store(0, std::memory_order_release);
+    REXLOG_INFO("[game menu] closed: interval {}, resolution {}, anti-aliasing {}, upscaler {}, frame generation {}",
+                g.now.mode[GameMenuMode()].interval, kResolutions[g.now.mode[GameMenuMode()].resolution], kAa[g.now.aa],
+                kUpscalers[g.now.upscaler], g.now.framegen);
+    return true;
+  }
+  const uint64_t freq = armGetSystemTickFreq(), at = armGetSystemTick();
+  if ((held & kDirs) != g.held_dirs) {
+    g.held_dirs = held & kDirs;
+    g.held_since = g.last_repeat = at;
+  } else if (g.held_dirs && at - g.held_since > freq * 4 / 10 && at - g.last_repeat > freq / 6) {
+    g.last_repeat = at;
+    down |= g.held_dirs;
+  }
+  if (!(down & kDirs))
+    return true;
+  SubRow rows[3];
+  const int n = GameRowsLocked(rows);
+  if (down & HidNpadButton_AnyUp)
+    g.selected = (g.selected + n - 1) % n;
+  else if (down & HidNpadButton_AnyDown)
+    g.selected = (g.selected + 1) % n;
+  else {
+    Profile &p = g.now.mode[GameMenuMode()];
+    ChangeSetting(g.now, p, rows[g.selected], (down & HidNpadButton_AnyRight) ? 1 : -1);
+    // The generated images go with 30 images a second: each row keeps the other in step.
+    if (rows[g.selected] == kSubFramegen && g.now.framegen)
+      p.interval = 2;
+    else if (rows[g.selected] == kSubInterval && p.interval != 2)
+      g.now.framegen = 0;
+    GameMenuApplyLocked();
+  }
+  draw();
+  return true;
+}
+
 void RunBootMenu(const std::filesystem::path &user_data_root) {
   g_user_root = user_data_root;  // fnxf_xiii (2026-10-28): the achievement lists
   BuildChoices();  // fnxf_xiii (2026-10-25): with the language packs
@@ -1316,6 +1571,8 @@ void RunBootMenu(const std::filesystem::path &user_data_root) {
     Save(s);
   }
   Apply(s);
+  GameMenuRemember(s);  // perf/exact-cpu (2026-12-31): the menu in play
+  rex::input::nx::g_pad_filter = &GameMenuPad;
 }
 
 // fnxf_xiii (2026-11-21): boot_menu_switch.h.

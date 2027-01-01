@@ -72,6 +72,7 @@ missing (an address inside a stretch of code no function claims), then the run r
 names several, it lists them and adds none: pick one with --gap-address 0x... (the resolver's rule: one per run).
 """
 import argparse
+import filecmp
 import os
 import platform
 import re
@@ -398,6 +399,9 @@ MANIFEST = 'fnxf_xiii_manifest.toml'
 LAYOUT_FILE = os.path.join(GEN, 'code_layout.txt')  # fnxf_xiii (2026-10-29): the layout the generated code has
 
 
+IMAGE = os.path.join(ROOT, 'out', 'default_image.bin')
+
+
 def codegen(rexglue, ignore_stamp=False, batched=False):
     layout = 'batched' if batched else 'per-function'
     previous = open(LAYOUT_FILE).read().strip() if os.path.isfile(LAYOUT_FILE) else ''
@@ -405,6 +409,20 @@ def codegen(rexglue, ignore_stamp=False, batched=False):
     step('2/4 Codegen from your default.xex (%s files)' % layout +
          (' (--regen: the stamp ignored)' if ignore_stamp else '') +
          (' (was %s: generated again)' % previous if switched else ''))
+    # perf/exact-cpu (2026-12-29): args_in_registers: the functions our code replaces or calls keep the old convention;
+    # a new hook changes that list, so the code.
+    sys.path.insert(0, os.path.join(ROOT, 'tools'))
+    import args_exclude
+    if args_exclude.write():
+        ignore_stamp = True
+    # (the list may have been written on its own since: the code keeps a copy of the one it was made with)
+    listed, made_with = args_exclude.OUT, os.path.join(GEN, 'args_exclude_used.txt')
+    if not os.path.isfile(made_with) or not filecmp.cmp(listed, made_with, shallow=False):
+        ignore_stamp = True
+    # perf/exact-cpu (2026-12-31): FNXF_XIII_GENERATED_FROZEN: passes were run on the generated code itself (reverb_loop.py...), a
+    # codegen would undo them: stop and say so.
+    if os.environ.get('FNXF_XIII_GENERATED_FROZEN') and (ignore_stamp or switched):
+        fail('the generated code would be made again and FNXF_XIII_GENERATED_FROZEN is set: %s changed?' % listed)
     manifest = MANIFEST
     if batched:
         # fnxf_xiii (2026-10-29): the manifest with one_function_per_file off, beside it (its paths are relative to its
@@ -418,6 +436,11 @@ def codegen(rexglue, ignore_stamp=False, batched=False):
         with open(os.path.join(APP, manifest), 'w', encoding='utf-8') as f:
             f.write('# Made by build_switch.py --batched from %s for one codegen run; deleted after it.\n' % MANIFEST)
             f.write(text)
+    # perf/exact-cpu (2026-12-29): the game's image, decrypted, for tools/vec_locals.py (which functions have their address
+    # taken); written only when the code is generated.
+    os.environ['REXGLUE_DUMP_IMAGE'] = IMAGE
+    if not os.path.isfile(IMAGE):
+        ignore_stamp = True
     try:
         run([rexglue, 'codegen', manifest] + (['--ignore-stamp'] if ignore_stamp or switched else []), cwd=APP)
     finally:
@@ -430,6 +453,7 @@ def codegen(rexglue, ignore_stamp=False, batched=False):
         fail('codegen wrote no %s' % os.path.join(GEN, 'fnxf_xiii_init.cpp'))
     with open(LAYOUT_FILE, 'w') as f:
         f.write(layout + '\n')
+    shutil.copyfile(listed, made_with)
 
 
 def post_codegen():
@@ -479,6 +503,43 @@ def profile_gcc_version(pgo_dir=PGO_DIR):
             (word,) = struct.unpack_from('<I', data, image + 4)
             return gcov_version_name(struct.pack('>I', word).decode('ascii', 'replace'))
     return ''
+
+
+def restamped_profile(pgo_dir, theirs, ours, out):
+    """fnxf_xiii (2026-12-28): the runs of pgo_dir copied to `out` with their objects' compiler version (GCC `theirs`,
+    "16.1") replaced by `ours` ("16.2"), for two releases of the same major version: the .gcda format and the functions'
+    checksums do not change between them, and the compiler still checks each function's checksums (one that differs is
+    compiled without its counts). The counts only guide the optimiser: they never change what the code does."""
+    import struct
+
+    def word(version):
+        major, minor = version.split('.')
+        return struct.unpack('>I', ('%c%d%s*' % (ord('A') + int(major) // 10, int(major) % 10, minor)).encode())[0]
+
+    old, new = struct.pack('<I', word(theirs)), struct.pack('<I', word(ours))
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    for n in sorted(os.listdir(pgo_dir)):
+        path = os.path.join(pgo_dir, n)
+        if not n.endswith('.fxpg'):
+            if os.path.isfile(path):
+                shutil.copyfile(path, os.path.join(out, n))
+            continue
+        with open(path, 'rb') as f:
+            data = bytearray(f.read())
+        (count,) = struct.unpack_from('<I', data, 8)
+        pos = 12
+        for _ in range(count):
+            (name_len,) = struct.unpack_from('<I', data, pos)
+            pos += 4 + name_len
+            (size,) = struct.unpack_from('<I', data, pos)
+            if data[pos + 8:pos + 12] != old:
+                fail('%s: an object not made with GCC %s' % (path, theirs))
+            data[pos + 8:pos + 12] = new
+            pos += 4 + size
+        with open(os.path.join(out, n), 'wb') as f:
+            f.write(data)
+    return out
 
 
 def devkita64_gcov_version(dkp):
@@ -675,7 +736,8 @@ def pgo_paths(opt):
     return PGO_DIR, PGO_GCDA, '/switch/fnxf_xiii/pgo'
 
 
-def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, portable_fp=False, uam=''):
+def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, portable_fp=False, uam='',
+                 plain_reads=False, mem_sim=False):
     pgo_dir, pgo_gcda, pgo_sd = pgo_paths(opt)
     if pgo == 'generate':
         # fnxf_xiii (2026-10-30): the profiling build at the level only: the counters are placed when each file is
@@ -693,6 +755,10 @@ def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, por
     # usual build), out/switch-o2-lto (the profiling build: out/switch-pgo-o2).
     if variant:
         build += '-' + variant
+    if plain_reads:  # perf/exact-cpu (2026-12-29): objects of its own
+        build += '-plain'
+    if mem_sim:  # perf/exact-cpu (2026-12-29): diagnostic, objects of its own
+        build += '-memsim'
     # fnxf_xiii (2026-10-24): the profile mode the folder was configured with (cmake's cache keeps FNXF_XIII_PGO): a
     # different one configures it again (out/switch goes from a release with counts to one without and back).
     mode = 'generate' if pgo == 'generate' else ('use' if pgo == 'use' else '')
@@ -712,7 +778,11 @@ def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, por
     # built without it instead, said once.
     if pgo == 'use':
         theirs, ours = profile_gcc_version(pgo_dir), devkita64_gcov_version(dkp)
-        if theirs and ours and theirs != ours:
+        if theirs and ours and theirs != ours and theirs.split('.')[0] == ours.split('.')[0]:
+            print('pgo: the runs in %s were made with GCC %s, this devkitA64 is GCC %s (the same major version): used all '
+                  'the same, each function checked by the compiler' % (pgo_dir, theirs, ours))
+            pgo_dir = restamped_profile(pgo_dir, theirs, ours, os.path.join(ROOT, 'out', 'pgo-restamped'))
+        elif theirs and ours and theirs != ours:
             print('pgo: the runs in %s were made with GCC %s, this devkitA64 is GCC %s: they cannot be used; the '
                   'release is built without a profile (make new runs with this devkitA64\'s profiling build)'
                   % (pgo_dir, theirs, ours))
@@ -763,6 +833,8 @@ def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, por
         warn_profile_layout(profile)
     want += ' ' + profile + (' ' + profile_id if profile_id else '')
     want += ' portable-fp' if portable_fp else ''  # fnxf_xiii (2026-11-01): a change reconfigures
+    want += ' plain-reads' if plain_reads else ''
+    want += ' mem-sim' if mem_sim else ''
     want += ' uam=' + uam  # fnxf_xiii (2026-11-06): the PC uam (build_host_uam), or none: a change reconfigures
     if not os.path.isfile(os.path.join(build, 'build.ninja')) or want != old_mode:
         run(['cmake', '-S', cmake_path(APP), '-B', cmake_path(build), '-G', 'Ninja',
@@ -773,6 +845,8 @@ def build_switch(dkp, jobs, configure_only=False, pgo='', opt='', lto=False, por
              '-DFNXF_XIII_PGO_PROFILE_ID=' + profile_id,
              '-DFNXF_XIII_OPT=' + (opt or ''), '-DFNXF_XIII_LTO=' + ('ON' if lto else 'OFF'),
              '-DFNXF_XIII_PORTABLE_FP=' + ('ON' if portable_fp else 'OFF'),
+             '-DFNXF_XIII_PLAIN_READS=' + ('ON' if plain_reads else 'OFF'),
+             '-DFNXF_XIII_MEM_SIM=' + ('ON' if mem_sim else 'OFF'),
              '-DFNXF_XIII_PGO_RUN_DIR=' + pgo_sd,
              '-DFNXF_XIII_UAM=' + (cmake_path(uam) if uam else ''),
              '-DREX_OUTPUT_DIR=' + cmake_path(sdk_lib)])
@@ -852,6 +926,11 @@ def main():
                     help='diagnostic: the vector / float instruction helpers in their portable (x86, Xenia-like) form '
                          'instead of the AArch64 ones (rex/ppc vmx_fp.h, fpu_est.h, intrinsics.h, context.h); the '
                          'whole game code compiles again')
+    ap.add_argument('--plain-reads', action='store_true',
+                    help="plain reads of the game's memory in the recompiled code (a build of its own: ...-plain)")
+    ap.add_argument('--mem-sim', action='store_true',
+                    help='diagnostic: the memory accesses of the game code shown to a model of the caches (a build of its '
+                         'own: ...-memsim; cpu/fnxf_xiii_mem_sim.cpp)')
     ap.add_argument('--lto', action='store_true',
                     help='link-time optimisation of the whole NRO (a build of its own: out/switch-...-lto)')
     a = ap.parse_args()
@@ -878,7 +957,7 @@ def main():
               'release from it' % GEN)
         return
     uam = build_host_uam(a.jobs)
-    build_switch(dkp, a.jobs, a.configure_only, a.pgo or '', a.opt or '', a.lto, a.portable_fp, uam)
+    build_switch(dkp, a.jobs, a.configure_only, a.pgo or '', a.opt or '', a.lto, a.portable_fp, uam, a.plain_reads, a.mem_sim)
 
 
 if __name__ == '__main__':

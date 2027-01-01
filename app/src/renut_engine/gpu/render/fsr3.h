@@ -16,6 +16,13 @@ struct HostSurface;
 
 // What the scene left for FSR this frame (render/draw.cpp MotionSceneInputsLocked).
 struct Fsr3SceneInputs {
+  // perf/exact-cpu (2026-12-31): the bindless slot of the game's own copy of 'depth' (one sample a pixel, its first), when
+  // no draw has written its motion since.
+  uint32_t depth_copy_slot = UINT32_MAX;
+  // perf/exact-cpu (2026-12-31, frame generation): the camera's motion: this frame's clip position (a row) times this is the
+  // last frame's, for whatever stands still. Found (draw.cpp CameraMotionLocked) or not.
+  bool camera = false;
+  float camera_motion[16] = {};
   plume::RenderTexture *motion = nullptr;  // RG16F: previous minus current position in normalized device coordinates
   HostSurface *depth = nullptr;            // the scene's depth target (0 near, 1 far)
   uint32_t width = 0, height = 0;          // the render size (host pixels): as drawn this frame

@@ -177,6 +177,8 @@ bool RexSwitchSetCurrentThreadCore(int core);
  * core (one of the mask's). False if the kernel refuses it or the mask leaves none of the process's cores.
  */
 bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask);
+// perf/exact-cpu (2026-12-29): the cores this process may use (bit n = core n); 7 when the kernel does not say.
+unsigned RexSwitchProcessCores();
 /* fnxf_xiii (2026-10-20, from sa2-nx): the same for another registered thread, by its pthread (Thread::native_handle()). */
 bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long long mask);
 
@@ -204,6 +206,12 @@ int RexSwitchCurrentCore(void);
  * and walks the heap (mallinfo).
  */
 void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len);
+
+/* fnxf_xiii (2026-12-28, thread_event_address_wait; sasrt-nx): an event's blocked threads sleep on a 32-bit word.
+ * WaitIfEqual: svcWaitForAddress (wait while *word == value, at most ns; false when it timed out);
+ * WakeAddress: svcSignalToAddress (wake up to count threads waiting on word, -1: all). */
+bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);
+void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
 
 #ifdef __cplusplus
 }

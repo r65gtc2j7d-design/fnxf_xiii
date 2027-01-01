@@ -43,6 +43,8 @@ REXCVAR_DEFINE_STRING(input_play, "", "Input",
 
 namespace rex::input::nx {
 
+bool (*g_pad_filter)(uint64_t held, int32_t left_x, int32_t left_y) = nullptr;
+
 namespace {
 
 constexpr int16_t kThumbThreshold = 0x4E00;
@@ -402,6 +404,12 @@ void SwitchInputDriver::Poll(size_t index) {
     RouteRecording(held, left, right);
   }
   DispatchMenuShortcuts(slot, held);
+  if (index == 0 && rex::input::nx::g_pad_filter) {
+    if (rex::input::nx::g_pad_filter(held, left.x, left.y)) {
+      held = 0;
+      left = right = {};
+    }
+  }
   X_INPUT_GAMEPAD gamepad{};
   uint16_t buttons = 0;
   const auto& fronts =

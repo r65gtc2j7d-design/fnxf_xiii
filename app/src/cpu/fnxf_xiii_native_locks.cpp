@@ -43,6 +43,7 @@
 // [lockwait] report every 10 s in the game log.
 //
 // Init-only cvar (a lock must not change sides while held). Switch only; elsewhere the original functions run.
+#include <rex/ab_trial.h>
 #include <rex/cvar.h>
 REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-25): sdk/src/system/xobject.cpp
 #include <rex/hook.h>
@@ -50,6 +51,7 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-25): sdk/src/syst
 
 #include <rex/frame_latency.h>
 
+#include "fnxf_xiii_once.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -61,8 +63,14 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-25): sdk/src/syst
 #include <switch.h>
 
 #include "cpu/fnxf_xiii_barging_lock.h"
+#include "cpu/fnxf_xiii_shared_door.h"
 #include "profiler/switch_cpu_profiler.h"
 #endif
+
+// cpu/fnxf_xiii_job_helpers.cpp
+uint32_t FnxfXiiiJobLockWaitBegin(uint32_t owner);
+bool FnxfXiiiIsJobMain();
+void FnxfXiiiJobLockWaitEnd(uint32_t opened);
 
 REXCVAR_DEFINE_BOOL(fnxf_xiii_native_game_locks, true, "fnxf_xiii",
                     "CPU: the game's own mutex class (sub_8243DA20 lock, sub_8243D8C0 try-lock, sub_8243DA78 unlock) "
@@ -103,6 +111,19 @@ REXCVAR_DEFINE_INT32(fnxf_xiii_native_game_locks_spin_us, 10, "fnxf_xiii",
                      "a wait took 25-70 us: the sleep, the hand-over and the wake cost more than the hold")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// perf/exact-cpu (2026-12-29), a trial: nothing else runs on the main thread's core, so a longer try costs nobody.
+REXCVAR_DEFINE_INT32(fnxf_xiii_native_game_locks_main_spin_us, -1, "fnxf_xiii",
+                     "CPU (fnxf_xiii_native_game_locks, with fnxf_xiii_job_helpers_main_core): the same limit for the main "
+                     "thread alone; -1: fnxf_xiii_native_game_locks_spin_us")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// perf/exact-cpu (2026-12-29): off until measured.
+REXCVAR_DEFINE_BOOL(fnxf_xiii_native_game_locks_short, true, "fnxf_xiii",
+                    "CPU (fnxf_xiii_native_game_locks): a free game mutex is taken and released without a call: the same "
+                    "lock word, the same atomic operations; a held one, or one with a waiter, goes the usual way")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, fnxf_xiii_diag_job_trace);
+
 REX_EXTERN(__imp__sub_8243DA20);
 REX_EXTERN(__imp__sub_8243D8C0);
 REX_EXTERN(__imp__sub_8243DA78);
@@ -111,6 +132,10 @@ REX_EXTERN(__imp__sub_8243DA78);
 // cpu/fnxf_xiii_sync_diag.cpp (fnxf_xiii_diag_sync_waits): each lock's time, when it is on.
 bool FnxfXiiiSyncDiagOn();
 void FnxfXiiiSyncDiagBare(uint32_t lock, uint32_t handle, uint32_t lr, uint64_t ns);
+// cpu/fnxf_xiii_job_diag.cpp (fnxf_xiii_diag_job_trace)
+bool FnxfXiiiJobTraceOn();
+int64_t FnxfXiiiJobTraceNow();
+void FnxfXiiiJobTraceWait(char kind, int64_t begin, uint32_t detail);
 #endif
 
 namespace {
@@ -127,8 +152,8 @@ int64_t Now() {
 }
 
 bool DiagOn() {
-  static const bool on = REXCVAR_GET(fnxf_xiii_diag_lock_contention);
-  return on;
+  static std::atomic<int8_t> on{-1};
+  return fnxf_xiii::OnceFlag(on, [] { return REXCVAR_GET(fnxf_xiii_diag_lock_contention); });
 }
 
 // ---- fnxf_xiii_diag_lock_contention ----
@@ -270,12 +295,12 @@ void MaybeReport(int64_t now) {
 }
 
 bool Native() {
-  static const bool on = [] {
+  static std::atomic<int8_t> on{-1};
+  return fnxf_xiii::OnceFlag(on, [] {
     const bool v = REXCVAR_GET(fnxf_xiii_native_game_locks);
     if (REXCVAR_GET(log_diagnostics)) REXLOG_INFO("[locks] the game's mutexes: {}", v ? "native (fnxf_xiii_native_game_locks)" : "kernel mutants");
     return v;
-  }();
-  return on;
+  });
 }
 
 // One per lock, by its guest address; never freed (a lock built again at the same address reuses its entry, free by
@@ -290,6 +315,9 @@ struct Entry {
   // fnxf_xiii_diag_lock_contention: the outermost acquire's site and time (written by the owner, read by waiters)
   std::atomic<SiteRow *> holder{nullptr};
   int64_t held_since = 0;
+  // perf/exact-cpu (2026-12-30, FnxfXiiiLockDoor): threads that read together what this lock protects while nobody holds it; whoever
+  // takes it waits for them to be out. Set once, by a thread that holds the lock: each one that takes it later sees it.
+  std::atomic<fnxf_xiii::SharedDoor *> door{nullptr};
 };
 constexpr uint32_t kEntries = 16384;
 Entry g_entries[kEntries];
@@ -323,8 +351,8 @@ uint64_t SpinTicks() {
 }
 
 bool LibnxLocks() {
-  static const bool on = !REXCVAR_GET(fnxf_xiii_diag_word_game_locks);
-  return on;
+  static std::atomic<int8_t> on{-1};
+  return fnxf_xiii::OnceFlag(on, [] { return !REXCVAR_GET(fnxf_xiii_diag_word_game_locks); });
 }
 uint32_t Self() {
   return uint32_t(threadGetCurHandle());
@@ -336,10 +364,24 @@ bool Mine(Entry &e) {
 bool TryAcquire(Entry &e) {
   return LibnxLocks() ? mutexTryLock(&e.mutex) : fnxf_xiii::barging_lock::TryAcquire(e.word);
 }
+// They are out within a few microseconds, unless something else has their core.
+[[gnu::noinline]] void WaitForReaders(fnxf_xiii::SharedDoor &door) {
+  const uint64_t start = armGetSystemTick(), budget = armNsToTicks(20'000);
+  door.WaitReaders([&](uint32_t) {
+    if (armGetSystemTick() - start >= budget) {
+      svcSleepThread(10'000);
+      return;
+    }
+    for (int i = 0; i < 16; ++i)
+      asm volatile("yield");
+  });
+}
 void Acquired(Entry &e) {
   if (!LibnxLocks())
     e.owner.store(Self(), std::memory_order_relaxed);
   e.depth = 1;
+  if (fnxf_xiii::SharedDoor *door = e.door.load(std::memory_order_relaxed))
+    WaitForReaders(*door);
 }
 void Release(Entry &e) {
   if (LibnxLocks()) {
@@ -356,8 +398,19 @@ int64_t TickNs() {
   return int64_t(armTicksToNs(armGetSystemTick()));
 }
 
+// fnxf_xiii_native_game_locks_main_spin_us: its ticks, or ~0 (not set).
+uint64_t MainSpinTicks() {
+  static const uint64_t ticks = [] {
+    const int32_t us = std::min(REXCVAR_GET(fnxf_xiii_native_game_locks_main_spin_us), 1000);
+    return us < 0 ? ~uint64_t(0) : armNsToTicks(uint64_t(us) * 1000);
+  }();
+  return ticks;
+}
+
 void LockContended(Entry &e) {
-  const uint64_t budget = SpinTicks();
+  uint64_t budget = SpinTicks();
+  if (const uint64_t mine = MainSpinTicks(); mine != ~uint64_t(0) && !RexAbFlipped(kRexAbLockSpin) && FnxfXiiiIsJobMain())
+    budget = mine;
   const uint64_t start = armGetSystemTick();
   auto spin = [&] {
     if (!budget || armGetSystemTick() - start >= budget)
@@ -371,7 +424,10 @@ void LockContended(Entry &e) {
       if (__atomic_load_n(&e.mutex, __ATOMIC_RELAXED) == 0 && mutexTryLock(&e.mutex))
         return;
     }
+    // perf/exact-cpu (2026-12-29, fnxf_xiii_job_helpers_main_core): a job worker holding it may finish on this core.
+    const uint32_t helped = FnxfXiiiJobLockWaitBegin(__atomic_load_n(&e.mutex, __ATOMIC_RELAXED) & ~0x40000000u);  // (libnx's waiters bit)
     mutexLock(&e.mutex);
+    FnxfXiiiJobLockWaitEnd(helped);
     return;
   }
   fnxf_xiii::barging_lock::AcquireContended(
@@ -394,8 +450,8 @@ void Lock(Entry &e) {
 
 // ---- fnxf_xiii_diag_lock_waits (2026-11-06): the waits only ----
 bool WaitsOn() {
-  static const bool on = REXCVAR_GET(fnxf_xiii_diag_lock_waits);
-  return on;
+  static std::atomic<int8_t> on{-1};
+  return fnxf_xiii::OnceFlag(on, [] { return REXCVAR_GET(fnxf_xiii_diag_lock_waits); });
 }
 struct WaitRow {
   std::atomic<uint64_t> key{0};  // lock << 32 | site; 0 = free
@@ -576,6 +632,61 @@ Entry *Pick(const uint8_t *base, uint32_t lock) {
   return EntryFor(lock);
 }
 
+// ---- fnxf_xiii_native_game_locks_short ----
+// The usual way asks six settings (each behind a guard) and libnx three times before it touches the lock. Here they are
+// asked once; what is left is libnx's own mutexTryLock and mutexUnlock on the same word, in line.
+std::atomic<uint32_t> g_short{0};  // 0 not decided yet, 1 on, 2 off
+[[gnu::always_inline]] inline uint32_t SelfInline() {
+  uint64_t tls;
+  asm("mrs %0, tpidrro_el0" : "=r"(tls));
+  return *reinterpret_cast<const uint32_t *>(tls + 484);  // libnx's threadGetCurHandle (checked by DecideShort)
+}
+[[gnu::noinline, gnu::cold]] bool DecideShort() {
+  const bool on = REXCVAR_GET(fnxf_xiii_native_game_locks_short) && Native() && LibnxLocks() && !DiagOn() && !WaitsOn() &&
+                  !FnxfXiiiSyncDiagOn() && !REXCVAR_GET(fnxf_xiii_diag_job_trace) && SelfInline() == Self();
+  g_short.store(on ? 1 : 2, std::memory_order_relaxed);
+  return on;
+}
+[[gnu::always_inline]] inline bool ShortOn() {
+  const uint32_t v = g_short.load(std::memory_order_relaxed);
+  if (v == 0) [[unlikely]]
+    return DecideShort();
+  return v == 1 && !RexAbFlipped(kRexAbShortLocks);
+}
+[[gnu::always_inline]] inline Entry *PickShort(const uint8_t *base, uint32_t lock) {
+  if (lock < 0x10000 || MutantHandle(base, lock) == 0) [[unlikely]]
+    return nullptr;
+  Entry &e = g_entries[(lock * 2654435761u) >> 18];
+  if (e.key.load(std::memory_order_acquire) == lock) [[likely]]
+    return &e;
+  return EntryFor(lock);
+}
+constexpr uint32_t kWaiters = 0x40000000u;
+[[gnu::always_inline]] inline void LockShort(Entry &e) {
+  const uint32_t self = SelfInline();
+  if ((__atomic_load_n(&e.mutex, __ATOMIC_RELAXED) & ~kWaiters) == self) {
+    ++e.depth;
+    return;
+  }
+  uint32_t free = 0;
+  if (!__atomic_compare_exchange_n(&e.mutex, &free, self, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) [[unlikely]]
+    LockContended(e);
+  e.depth = 1;
+  if (fnxf_xiii::SharedDoor *door = e.door.load(std::memory_order_relaxed)) [[unlikely]]
+    WaitForReaders(*door);
+}
+[[gnu::always_inline]] inline bool UnlockShort(Entry &e) {
+  const uint32_t self = SelfInline();
+  if ((__atomic_load_n(&e.mutex, __ATOMIC_RELAXED) & ~kWaiters) != self) [[unlikely]]
+    return false;
+  if (--e.depth == 0) {
+    uint32_t mine = self;
+    if (!__atomic_compare_exchange_n(&e.mutex, &mine, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) [[unlikely]]
+      mutexUnlock(&e.mutex);  // a thread sleeps on it
+  }
+  return true;
+}
+
 #endif  // __SWITCH__
 
 #if defined(__aarch64__)
@@ -587,12 +698,41 @@ int64_t NowNs() {
 
 }  // namespace
 
-extern "C" REX_FUNC(sub_8243DA20) {
+#if defined(__SWITCH__)
+// cpu/fnxf_xiii_contact_queries.cpp: the door for the readers of what `lock` protects (one of the game's mutexes: the physics world's), made
+// at the first call; `word` is 0 while nobody holds the lock. Null: this lock has none.
+fnxf_xiii::SharedDoor *FnxfXiiiLockDoor(const uint8_t *base, uint32_t lock, const uint32_t *&word) {
+  static fnxf_xiii::SharedDoor the_door;
+  Entry *e = LibnxLocks() ? Pick(base, lock) : nullptr;
+  if (!e)
+    return nullptr;
+  word = &e->mutex;
+  fnxf_xiii::SharedDoor *door = e->door.load(std::memory_order_acquire);
+  if (!door) [[unlikely]] {
+    Lock(*e);
+    e->door.store(door = &the_door, std::memory_order_release);
+    Unlock(*e);
+  }
+  return door;
+}
+// Its diagnostic: the lock held by the calling thread around the game's own use of it.
+void FnxfXiiiLockHold(const uint8_t *base, uint32_t lock, bool hold) {
+  if (Entry *e = Pick(base, lock)) {
+    if (hold)
+      Lock(*e);
+    else
+      Unlock(*e);
+  }
+}
+#endif
+
+[[gnu::noinline]] static void LockHook(PPCContext &__restrict ctx, uint8_t *base) {
   const uint32_t lock = ctx.r3.u32;
 #if defined(__aarch64__)
   const bool diag = FnxfXiiiSyncDiagOn();
   const uint32_t lr = uint32_t(ctx.lr);
   const int64_t t0 = diag ? NowNs() : 0;
+  const int64_t traced = FnxfXiiiJobTraceOn() ? FnxfXiiiJobTraceNow() : 0;
 #endif
 #if defined(__SWITCH__)
   if (Entry *e = Pick(base, lock)) {
@@ -609,9 +749,24 @@ extern "C" REX_FUNC(sub_8243DA20) {
     __imp__sub_8243DA20(ctx, base);
   }
 #if defined(__aarch64__)
+  if (traced && FnxfXiiiJobTraceNow() - traced > 3000) [[unlikely]]
+    FnxfXiiiJobTraceWait('M', traced, lock);
   if (diag)
     FnxfXiiiSyncDiagBare(lock, MutantHandle(base, lock), lr, uint64_t(NowNs() - t0));
 #endif
+}
+
+extern "C" REX_FUNC(sub_8243DA20) {
+#if defined(__SWITCH__)
+  if (ShortOn()) [[likely]] {
+    if (Entry *e = PickShort(base, ctx.r3.u32)) [[likely]] {
+      LockShort(*e);
+      ctx.r3.u64 = 0;  // WAIT_OBJECT_0
+      return;
+    }
+  }
+#endif
+  LockHook(ctx, base);
 }
 
 extern "C" REX_FUNC(sub_8243D8C0) {
@@ -624,7 +779,7 @@ extern "C" REX_FUNC(sub_8243D8C0) {
   __imp__sub_8243D8C0(ctx, base);
 }
 
-extern "C" REX_FUNC(sub_8243DA78) {
+[[gnu::noinline]] static void UnlockHook(PPCContext &__restrict ctx, uint8_t *base) {
 #if defined(__SWITCH__)
   if (Entry *e = Pick(base, ctx.r3.u32)) {
     if (DiagOn() && Mine(*e))
@@ -634,4 +789,16 @@ extern "C" REX_FUNC(sub_8243DA78) {
   }
 #endif
   __imp__sub_8243DA78(ctx, base);
+}
+
+extern "C" REX_FUNC(sub_8243DA78) {
+#if defined(__SWITCH__)
+  if (ShortOn()) [[likely]] {
+    if (Entry *e = PickShort(base, ctx.r3.u32)) [[likely]] {
+      ctx.r3.u64 = UnlockShort(*e) ? 1 : 0;
+      return;
+    }
+  }
+#endif
+  UnlockHook(ctx, base);
 }

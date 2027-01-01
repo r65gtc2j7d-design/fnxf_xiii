@@ -237,6 +237,7 @@ namespace plume {
         boundShaders[0] = boundShaders[1] = boundShaders[2] = nullptr;
         std::fill(std::begin(boundGroups), std::end(boundGroups), 0);
         extraWriteMask = 0;
+        extraZero = false;  // (end() put the GPU's state back)
         graphicsLayout = computeLayout = nullptr;
         boundImageSet = boundSamplerSet = 0;
         boundImageCount = boundSamplerCount = 0;
@@ -283,6 +284,10 @@ namespace plume {
 
     void Deko3DCommandList::end() {
         flushBarriers();
+        if (extraZero) {
+            graphicsPipeline = nullptr;  // (nothing to bind any more)
+            setExtraZero(false);
+        }
         list = dkCmdBufFinishList(cmd);
         open = false;
         // fnxf_xiii (2026-10-19, render-thread proposal 13): this list's draws into the totals.
@@ -311,6 +316,22 @@ namespace plume {
         DkBarrier mode = DkBarrier_None;
         bool copy = (stages & RenderBarrierStage::COPY) != 0;
         for (uint32_t i = 0; i < textureBarriersCount; i++) {
+            // perf/exact-cpu (2026-12-29, Deko3DOptions::msCompression 4): a compressed multisampled depth target holds
+            // planes, not samples; the GPU writes the samples out before a shader or a copy reads them (no barrier may
+            // follow between two of these layouts: Renut's lean barriers).
+            const RenderTextureLayout next = textureBarriers[i].layout;
+            if (next == RenderTextureLayout::SHADER_READ || next == RenderTextureLayout::DEPTH_READ ||
+                next == RenderTextureLayout::COPY_SOURCE || next == RenderTextureLayout::RESOLVE_SOURCE) {
+                const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
+                if (t && t->valid && t->compressedMsDepth) {
+                    const DkImageView v = t->defaultView();
+                    beforeWork();
+                    dkCmdBufBindRenderTargets(cmd, nullptr, 0, &v);
+                    dkCmdBufResolveDepthValues(cmd);
+                    if (framebuffer)
+                        setFramebuffer(framebuffer);
+                }
+            }
             switch (textureBarriers[i].layout) {
             case RenderTextureLayout::SHADER_READ:
             case RenderTextureLayout::DEPTH_READ:
@@ -553,6 +574,35 @@ namespace plume {
         ++statDraws;
     }
 
+    static void bindColorState(Deko3DCommandList &cl, const Deko3DGraphicsPipeline *p) {
+        if (!cl.extraZero) {
+            dkCmdBufBindColorState(cl.cmd, &p->color);
+            return;
+        }
+        DkColorState c = p->color;
+        dkColorStateSetBlendEnable(&c, 1, true);
+        dkCmdBufBindColorState(cl.cmd, &c);
+    }
+
+    void Deko3DCommandList::setExtraZero(bool zero) {
+        if (extraZero == zero)
+            return;
+        extraZero = zero;
+        // SET_CT_MRT_ENABLE (0x0FAC, immediate): off, each target gets the shader's first output, with its own blending.
+        const uint32_t word = (4u << 29) | ((zero ? 0u : 1u) << 16) | (0x0FACu >> 2);
+        dkCmdBufReplayCmds(cmd, &word, 1);
+        if (zero) {
+            DkBlendState s;
+            dkBlendStateDefaults(&s);
+            dkBlendStateSetFactors(&s, DkBlendFactor_Zero, DkBlendFactor_Zero, DkBlendFactor_Zero, DkBlendFactor_Zero);
+            dkCmdBufBindBlendStates(cmd, 1, &s, 1);
+            boundGroups[4] = 0;
+        }
+        boundGroups[2] = 0;
+        if (graphicsPipeline && graphicsPipeline->valid)
+            bindColorState(*this, graphicsPipeline);
+    }
+
     void Deko3DCommandList::setPipeline(const RenderPipeline *pipeline) {
         const Deko3DPipeline *base = static_cast<const Deko3DPipeline *>(pipeline);
         if (base == nullptr)
@@ -572,6 +622,8 @@ namespace plume {
         graphicsPipeline = p;
         if (!p->valid)
             return;
+        if (extraZero && p->blendCount > 1) [[unlikely]]
+            setExtraZero(false);  // target 1 is its own
         // fnxf_xiii (2026-10-19): a load and a store (a lost count is possible between two recording threads), not
         // an exclusive read-modify-write loop: the A57 has no LSE atomics.
         auto bump = [](std::atomic<uint64_t> &c) { c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); };
@@ -607,7 +659,7 @@ namespace plume {
                 dkCmdBufSetSampleMask(cmd, p->sampleMask & 0xFFFFu);
             }
             if (changed(2))
-                dkCmdBufBindColorState(cmd, &p->color);
+                bindColorState(*this, p);
             if (changed(3)) {
                 if (extraWriteMask) {
                     // fnxf_xiii (2026-11-06, Deko3DSetExtraWriteMask): the targets past the pipeline's own as asked.
@@ -1180,7 +1232,7 @@ namespace plume {
             return;
         // The timestamp when the work before it has finished (bottom of the pipe), as Vulkan's.
         beforeWork();
-        dkCmdBufReportCounter(cmd, DkCounter_Timestamp, dkMemBlockGetGpuAddr(pool->block) + uint64_t(queryIndex) * 16);
+        dkCmdBufReportCounter(cmd, g_deko3dQueryCounter ? DkCounter(g_deko3dQueryCounter) : DkCounter_Timestamp, dkMemBlockGetGpuAddr(pool->block) + uint64_t(queryIndex) * 16);
     }
 
     void Deko3DCommandList::setBlendConstant(const float rgba[4]) {
@@ -1292,10 +1344,11 @@ namespace plume {
                             light ? (DkInvalidateFlags_Image | DkInvalidateFlags_Shader) : DkInvalidateFlags_Image);
     }
 
-    bool Deko3DSetExtraWriteMask(RenderCommandList *commandList, uint32_t mask) {
+    bool Deko3DSetExtraWriteMask(RenderCommandList *commandList, uint32_t mask, bool zero) {
         Deko3DCommandList *cl = static_cast<Deko3DCommandList *>(commandList);
         if (!cl)
             return false;
+        cl->setExtraZero(zero);
         if (cl->extraWriteMask == mask)
             return true;
         cl->extraWriteMask = mask;
@@ -1474,6 +1527,10 @@ namespace plume {
 
     // ---- Deko3DSwapChain
 
+    }  // namespace plume
+    extern "C" void RexSwitchPerfPresentQuiesce(NWindow *nw);  // sdk/src/ui/switch_perf.cpp
+    namespace plume {
+
     Deko3DSwapChain::Deko3DSwapChain(Deko3DCommandQueue *queue, const RenderSwapChainDesc &desc) : queue(queue), device(queue->device), desc(desc) {
         resize();
     }
@@ -1484,6 +1541,9 @@ namespace plume {
         if (!swapchain)
             return;
         dkQueueWaitIdle(device->queue);
+        // fnxf_xiii (2026-12-28, fnxf_xiii_async_present): the buffer dequeued ahead goes back first (libnx does not
+        // release the window's buffers while one is dequeued).
+        RexSwitchPerfPresentQuiesce(desc.renderWindow ? desc.renderWindow : nwindowGetDefault());
         dkSwapchainDestroy(swapchain);
         swapchain = nullptr;
         textures.clear();
@@ -1505,7 +1565,8 @@ namespace plume {
             w = width ? width : 1280;
             h = height ? height : 720;
         }
-        if (swapchain && w == width && h == height)
+        const uint32_t count = std::max<uint32_t>(wantCount ? wantCount : desc.textureCount, 2);
+        if (swapchain && w == width && h == height && count == madeCount)
             return true;
         destroy();
         if (wantWidth && wantHeight) {
@@ -1519,7 +1580,6 @@ namespace plume {
         DkImageFormat format = toDkFormat(desc.format);
         if (format == DkImageFormat_None)
             format = DkImageFormat_RGBA8_Unorm;
-        const uint32_t count = std::max<uint32_t>(desc.textureCount, 2);
         std::vector<const DkImage *> images;
         for (uint32_t i = 0; i < count; i++) {
             auto t = std::make_unique<Deko3DTexture>(device);
@@ -1550,6 +1610,7 @@ namespace plume {
             logf("dkSwapchainCreate failed");
             return false;
         }
+        madeCount = count;
         dkSwapchainSetSwapInterval(swapchain, vsync ? interval : 0);
         logf("swapchain: %u images of %ux%u (format %d), swap interval %u", count, w, h, int(format), vsync ? interval : 0u);
         return true;
@@ -1561,6 +1622,10 @@ namespace plume {
         auto *sc = static_cast<Deko3DSwapChain *>(swapChain);
         sc->wantWidth = width;
         sc->wantHeight = height;
+    }
+
+    void Deko3DSetSwapChainImages(RenderSwapChain *swapChain, uint32_t count) {
+        static_cast<Deko3DSwapChain *>(swapChain)->wantCount = count;
     }
 
     void Deko3DSwapChain::setVsyncEnabled(bool vsyncEnabled) {

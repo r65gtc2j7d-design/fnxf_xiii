@@ -442,6 +442,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // (not a key bit: the same for the whole session).
   if (const uint32_t fx = ((key.reserved >> 8) & 7u) | (DrsShaderBit() ? 1u : 0u))
     spec[spec_count++] = plume::RenderSpecConstant(914, fx);
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_deko3d_shadow_gather): nx_shaders/shadow_gather.h (key.reserved bit 11, draw.cpp).
+  if (key.reserved & 0x800u)
+    spec[spec_count++] = plume::RenderSpecConstant(915, 1);
   desc.specConstants = spec_count ? spec : nullptr;
   desc.specConstantsCount = spec_count;
   if (REXCVAR_GET(fnxf_xiii_deko3d_variant_log)) {

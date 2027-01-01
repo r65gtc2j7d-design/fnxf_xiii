@@ -29,6 +29,7 @@
 
 #include <fmt/format.h>
 
+#include <rex/ab_trial.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -103,6 +104,7 @@ struct Frame {
   uint32_t pieces = 0, kicks = 0, draws = 0, tail_draws = 0;
   double submit_ms = 0;
   bool have_pieces = false;
+  bool flipped = false;  // perf/exact-cpu (2026-12-29): kRexAbSoftKicks' side at the Swap
   // fnxf_xiii (2026-11-05, sixth round): NoteAcquire.
   uint64_t next = 0;   // the Swap presented after this one
   uint64_t shown = 0;  // the refresh it went on screen at (0: not seen)
@@ -149,6 +151,10 @@ constexpr double kPartsLineMs = 5.0;
 constexpr uint32_t kPartsLinesPerReport = 40;
 thread_local uint64_t t_part_wall[kPartCount] = {}, t_part_cpu[kPartCount] = {};
 Stat g_part_wall[kPartCount], g_part_total;
+// perf/exact-cpu (2026-12-29): the time from the Swap to the GPU's end of the frame and the late frames, by side of the live
+// comparison of fnxf_xiii_deko3d_soft_kicks.
+Stat g_side_ms[2];
+uint64_t g_side_late[2] = {};
 Stat g_pieces, g_kicks, g_draws, g_tail_draws, g_submit_ms;  // fnxf_xiii (2026-11-05, progressive submit)
 // fnxf_xiii (2026-11-05, sixth round): the frames seen on screen (NoteAcquire).
 constexpr uint32_t kSlots = 8;
@@ -274,7 +280,7 @@ void AnalyseLocked(uint64_t now_refresh_ns) {
       ++g_next_analysed;
       continue;
     }
-    const uint32_t interval = std::max<uint32_t>(1, fnxf_xiii::frame_interval::SwapInterval(true));
+    const uint32_t interval = std::max<uint32_t>(1, fnxf_xiii::frame_interval::SwapInterval(true, g_next_analysed - 1));
     const uint64_t deadline = g_last_taken ? g_last_taken + interval : ready_refresh;
     const uint64_t taken = std::max(deadline, ready_refresh);
     uint64_t deadline_ns = 0;
@@ -292,6 +298,7 @@ void AnalyseLocked(uint64_t now_refresh_ns) {
     g_submit.Add(Ms(f.t[kAcquired], f.t[kSubmitted]));
     g_present.Add(Ms(f.t[kSubmitted], f.t[kPresented]));
     g_gpu.Add(Ms(f.t[kSubmitted], f.gpu));
+    g_side_ms[f.flipped].Add(Ms(f.t[kSwap], f.gpu));
     for (int i = 0; i < 4; ++i) {
       double wall, off;
       StepMs(f, i, wall, off);
@@ -320,6 +327,7 @@ void AnalyseLocked(uint64_t now_refresh_ns) {
     }
     if (g_last_taken && ready_refresh > deadline) {
       ++g_drops;
+      ++g_side_late[f.flipped];
       g_extra += ready_refresh - deadline;
       if (g_drop_lines++ < kDropLinesPerReport) {
         // The first stage past the deadline is the one that made the frame late.
@@ -390,6 +398,13 @@ void ReportLocked() {
                 "more {}", g_seen_frames, g_seen_unknown, g_seen_bins[0], g_seen_bins[1], g_seen_bins[2],
                 g_seen_bins[3], g_seen_bins[4]);
   g_seen_frames = g_seen_unknown = g_seen_lines = 0;
+  for (int i = 0; i < 2; ++i) {
+    if (g_side_ms[i].n)
+      REXLOG_INFO("[vsync] soft kicks {}: {} frames, Swap to the GPU's end {} ms mean/worst, {} late",
+                  i ? "the other way" : "as set", g_side_ms[i].n, g_side_ms[i].Text(), g_side_late[i]);
+    g_side_ms[i] = Stat{};
+    g_side_late[i] = 0;
+  }
   std::fill(std::begin(g_seen_bins), std::end(g_seen_bins), 0);
   g_part_total = Stat{};
   for (Stat &st : g_part_wall)
@@ -460,7 +475,7 @@ void NoteShownLocked(uint64_t prev, uint64_t r) {
   const uint64_t d = r - k.shown;
   ++g_seen_frames;
   ++g_seen_bins[std::min<uint64_t>(d, 5) - 1];
-  const uint32_t interval = std::max<uint32_t>(1, fnxf_xiii::frame_interval::SwapInterval(true));
+  const uint32_t interval = std::max<uint32_t>(1, fnxf_xiii::frame_interval::SwapInterval(true, k.swap));
   if (d > interval && g_seen_lines++ < kDropLinesPerReport) {
     uint64_t due_ns = 0;
     RefreshTime(k.shown + interval, due_ns);
@@ -558,6 +573,7 @@ void Mark(uint64_t swap, Stage stage) {
     f = Frame{};
     f.swap = swap;
     f.start = have ? VblankTime(start_target) : 0;
+    f.flipped = RexAbFlipped(kRexAbSoftKicks);
     if (f.start > now)
       f.start = 0;
     if (!g_next_analysed)

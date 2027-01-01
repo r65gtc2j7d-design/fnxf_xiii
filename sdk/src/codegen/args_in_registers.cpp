@@ -760,6 +760,40 @@ void Phase3(Pass& P, const std::vector<int>& order) {
     s.dem = 0;
     s.ex = (kR3 | kF1) & s.dany & ~(s.val ? kR3 : 0u);
   }
+  // perf/exact-cpu: a function that keeps the old ABI (hooked, setjmp, code that swaps registers around a call) reads
+  // ctx after its calls: what it reads there must be exported too, beside r3 and f1 (the C runtime's _flushall gets its
+  // loop's limit address back from its exception helper in r10; found by tools/args_difftest).
+  for (size_t fi = 0; fi < nf; ++fi) {
+    const Fn& f = P.fns[fi];
+    if (f.eligible)
+      continue;
+    std::vector<uint32_t> live(f.n + 1, 0);
+    bool again = true;
+    while (again) {
+      again = false;
+      for (int i = f.n - 1; i >= 0; --i) {
+        uint32_t o = 0;
+        for (uint32_t e = f.succOff[i]; e < f.succOff[i + 1]; ++e)
+          o |= live[f.succ[e]];
+        Kind k = static_cast<Kind>(f.kind[i]);
+        uint32_t l = (k == kCallU || k == kCallF) ? 0 : (f.use[i] | (o & ~f.dfull[i]));
+        if (l & ~live[i]) {
+          live[i] |= l;
+          again = true;
+        }
+      }
+    }
+    for (int i = 0; i < f.n; ++i) {
+      if (static_cast<Kind>(f.kind[i]) != kCallF || !P.IsFast(f.callee[i]))
+        continue;
+      uint32_t o = 0;
+      for (uint32_t e = f.succOff[i]; e < f.succOff[i + 1]; ++e)
+        o |= live[f.succ[e]];
+      Summary& G = P.S[f.callee[i]];
+      G.dem |= o & G.dany;
+      G.ex = (G.dem | kR3 | kF1) & G.dany & ~(G.val ? kR3 : 0u);
+    }
+  }
   std::deque<int> work(order.begin(), order.end());
   std::vector<uint8_t> inq(nf, 0);
   for (int i : order)
@@ -987,6 +1021,12 @@ Emitted EmitFunction(Pass& P, int fi, std::string_view prefixLines, bool direct,
       } else {
         outBody.push_back(fmt::format("{}{};", ind, call));
       }
+      if (P.opt.poison) {
+        // perf/exact-cpu: what the call leaves undefined for the caller (tools/args_difftest)
+        uint32_t um = G.dany & ~G.ex & ~rl2 & ~((G.val && (la & kR3)) ? kR3 : 0u);
+        if (um)
+          outBody.push_back(fmt::format("{}ME_AFTER_POISON(0x{:X});", ind, um));
+      }
       ReloadLines(rl2, ind, outBody);
     } else {
       outBody.push_back(ReplaceRefs(line));
@@ -1141,11 +1181,28 @@ void ApplyArgsInRegisters(const std::vector<std::string>& names, std::vector<std
     stats->eligible = order.size();
   }
   // emission
+  std::vector<std::pair<size_t, std::string>> legacyText;  // f.lines point into bodies: replaced at the end
   std::vector<std::unordered_set<std::string>> protoSeen(total);
   for (size_t fi = 0; fi < P.fns.size(); ++fi) {
     Fn& f = P.fns[fi];
-    if (!f.eligible)
+    if (!f.eligible) {
+      if (P.opt.poison) {  // perf/exact-cpu: what its calls leave undefined in ctx (tools/args_difftest)
+        std::vector<uint32_t> after(f.lines.size(), 0);
+        for (int i = 0; i < f.n; ++i)
+          if (static_cast<Kind>(f.kind[i]) == kCallF && P.IsFast(f.callee[i]) && f.rawLine[i] >= 0) {
+            const Summary& G = P.S[f.callee[i]];
+            after[f.rawLine[i]] = G.dany & ~G.ex & ~(G.val ? kR3 : 0u);
+          }
+        std::string text = prefix[f.bodyIndex] + fmt::format("DEFINE_REX_FUNC({}) {{\n", f.name);
+        for (size_t l = 0; l < f.lines.size(); ++l) {
+          text += std::string(f.lines[l]) + "\n";
+          if (after[l])
+            text += fmt::format("\tME_AFTER_CALL_POISON(0x{:X});\n", after[l]);
+        }
+        legacyText.emplace_back(f.bodyIndex, text + "}\n\n");
+      }
       continue;
+    }
     size_t b = f.bodyIndex;
     bool direct = P.direct[fi] != 0;
     Emitted em = EmitFunction(P, static_cast<int>(fi), prefix[b], direct, stats);
@@ -1165,6 +1222,8 @@ void ApplyArgsInRegisters(const std::vector<std::string>& names, std::vector<std
     text += "\n";
     bodies[b] = std::move(text);
   }
+  for (auto& [b, text] : legacyText)
+    bodies[b] = std::move(text);
 }
 
 }  // namespace rex::codegen

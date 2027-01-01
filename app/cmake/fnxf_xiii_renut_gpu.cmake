@@ -61,7 +61,7 @@ function(fnxf_xiii_renut_shader_cache TARGET)
     # The pre-pass's compile threads allocate from slabs of their own (nx_shaders/thread_alloc.cpp): newlib's
     # malloc, which has one lock for the process, is wrapped in the executable's link.
     target_link_options(${TARGET} INTERFACE
-        "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=pthread_mutex_lock,--wrap=__malloc_lock,--wrap=_malloc_r,--wrap=_free_r,--wrap=_realloc_r,--wrap=_calloc_r,--wrap=_memalign_r")
+        "-Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=pthread_mutex_lock,--wrap=__malloc_lock,--wrap=_malloc_r,--wrap=_free_r,--wrap=_realloc_r,--wrap=_calloc_r,--wrap=_memalign_r,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv")
     target_link_libraries(${TARGET} PRIVATE "${DEVKITPRO}/portlibs/switch/lib/libz.a")
 endfunction()
 

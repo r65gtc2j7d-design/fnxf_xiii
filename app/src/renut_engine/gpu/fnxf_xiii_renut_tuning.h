@@ -25,6 +25,8 @@
 #include <filesystem>
 #include <string>
 
+#include <rex/ab_trial.h>  // perf/exact-cpu (2026-12-29)
+
 #include <xxhash.h>
 
 namespace plume {
@@ -51,9 +53,13 @@ struct Latched {
   bool resolve_skip = false;
   bool depth_words_lazy = false;
   bool depth_handover = false;
+  bool shadow_words_direct = false;  // perf/exact-cpu (2026-12-29)
+  bool present_copy = false;         // perf/exact-cpu (2026-12-29)
+  bool resolve_pairs = false;        // perf/exact-cpu (2026-12-29)
   bool depth24 = false;
   bool push_constants = false;
   bool kick_submit = false;
+  int soft_kicks = 0;  // perf/exact-cpu (2026-12-29)
   bool late_input = false;
   bool ring_cleaner = false;
   bool push_constants_verify = false;
@@ -304,6 +310,15 @@ inline bool ResolveSkipOn() { return Latch().resolve_skip; }
 // fnxf_xiii_renut_depth_words_lazy (2026-10-19): depth resolve words only where read; counted 0 a resolve without them,
 // 1 written late, 2 read stale (the source had changed).
 inline bool DepthWordsLazyOn() { return Latch().depth_words_lazy; }
+// fnxf_xiii_deko3d_shadow_words_direct (perf/exact-cpu, 2026-12-29): the shadow cascades' words drawn where they are read.
+inline bool ShadowWordsDirectOn() { return Latch().shadow_words_direct && !RexAbFlipped(kRexAbShadowWords); }
+void CountShadowWordsDirect();
+// fnxf_xiii_deko3d_present_copy (perf/exact-cpu, 2026-12-29): the display pass without a gamma ramp that changes nothing.
+inline bool PresentCopyOn() { return Latch().present_copy && !RexAbFlipped(kRexAbPresentCopy); }
+// fnxf_xiii_deko3d_resolve_pairs (perf/exact-cpu, 2026-12-29): samples 0 and 1 of a 2x target copied by one draw. Counted: 0 by
+// one draw, 1 sample 0 drawn alone after all, 2 sample 0 drawn before the other's resolve was known.
+inline bool ResolvePairsOn() { return Latch().resolve_pairs && !RexAbFlipped(kRexAbResolvePairs); }
+void CountResolvePair(int what);
 void CountLazyWords(int what);
 // 2026-10-20: a draw's fetch data checked for the 16-byte alignment the aw4 shader pass relies on.
 void CountFetchAlignment(bool aligned);
@@ -320,6 +335,8 @@ inline bool PushConstantsOn() { return Latch().push_constants; }
 // fnxf_xiii_deko3d_kick_submit (2026-10-19, input latency): a frame's command lists are submitted at the game's kicks, not
 // only at the present; fnxf_xiii_deko3d_ring_cleaner (render-thread proposal 23): the upload ring cleaned by another core.
 inline bool KickSubmitOn() { return Latch().kick_submit; }
+// fnxf_xiii_deko3d_soft_kicks (2026-12-29): a frame's lists also end at its resolves (backend/video.cpp SoftKickLocked).
+inline int SoftKickMode() { return Latch().soft_kicks; }
 // fnxf_xiii_late_input (2026-10-19, input latency): backend/render_thread.cpp.
 inline bool LateInputOn() { return Latch().late_input; }
 inline bool RingCleanerOn() { return Latch().ring_cleaner; }

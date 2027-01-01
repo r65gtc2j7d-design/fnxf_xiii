@@ -29,6 +29,8 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-25): sdk/src/syst
 extern "C" void RexSwitchPerfAdd(unsigned id, u64 value);
 extern "C" void RexSwitchPerfMax(unsigned id, u64 value);
 
+REXCVAR_DEFINE_BOOL(audio_diag_missing, false, "Audio",
+                    "Logs how much sound was not ready in time and played as silence ([audio out] lines)");
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 REXCVAR_DEFINE_BOOL(audio_switch_pump, true, "Audio",
                     "Ask the game for one frame every 5.333 ms (187.5 Hz pump, like "
@@ -40,6 +42,28 @@ REXCVAR_DEFINE_INT32(audio_switch_frames_in_queue, 10, "Audio",
                      "(cushion; 10 = 53 ms, 6 up to build 105). A longer queue lets the game wait without cutting the "
                      "output, at the cost of latency: masseffect_audio_wait_server_ms waits up to 30 ms; read "
                      "when the audio is opened");
+
+// perf/exact-cpu (2026-12-30), audio_diag_missing: how busy the core of the thread that mixes the sound is, every 10 s. Only a
+// thread on a core may ask for its idle time: AudioSystem::WorkerThreadMain calls this after each block of sound.
+void RexSwitchAudioCoreBusy() {
+  if (!REXCVAR_GET(audio_diag_missing))
+    return;
+  static u32 last_core = ~0u;
+  static u64 last_idle = 0, last_tick = 0;
+  const u64 tick = armGetSystemTick();
+  if (last_tick && armTicksToNs(tick - last_tick) < 10'000'000'000ull)
+    return;
+  const u32 core = svcGetCurrentProcessorNumber();
+  u64 idle = 0;
+  if (R_FAILED(svcGetInfo(&idle, InfoType_IdleTickCount, INVALID_HANDLE, core)))
+    return;
+  if (last_tick && core == last_core)
+    REXLOG_INFO("[audio out] core {} busy {:.1f} %", core,
+                100.0 * (1.0 - double(idle - last_idle) / double(tick - last_tick)));
+  last_core = core;
+  last_idle = idle;
+  last_tick = tick;
+}
 
 namespace rex::audio::nx {
 
@@ -342,6 +366,19 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   Result rc = audoutAppendAudioOutBuffer(&output.buffers[buffer_index]);
   RexSwitchPerfAdd(24, frames_mixed);
   RexSwitchPerfAdd(25, frames_missing);
+  // perf/exact-cpu (2026-12-29), audio_diag_missing: the sound the game had not ready in time (played as silence)
+  if (REXCVAR_GET(audio_diag_missing)) {
+    static uint64_t mixed = 0, missing = 0, holes = 0, buffers = 0;
+    static bool hole = false;
+    mixed += frames_mixed;
+    missing += frames_missing;
+    holes += frames_missing && !hole;
+    hole = frames_missing != 0;
+    if (++buffers % 470 == 0) {
+      REXLOG_INFO("[audio out] {} buffers: {} frames mixed, {} missing in {} holes", buffers, mixed, missing, holes);
+      mixed = missing = holes = 0;
+    }
+  }
   if (R_SUCCEEDED(rc)) {
     RexSwitchPerfAdd(26, pcm_nonzero ? 1 : 0);
     RexSwitchPerfAdd(27, 1);

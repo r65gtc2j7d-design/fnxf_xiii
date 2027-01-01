@@ -6,6 +6,7 @@
  * scheme, which is what decides whether the game stutters or not.
  */
 
+#include <rex/ab_trial.h>
 #include <rex/platform.h>
 
 #if REX_PLATFORM_SWITCH
@@ -29,6 +30,8 @@
 #include <cstring>  // fnxf_xiii (2026-10-20, from sa2-nx): RexSwitchSetThreadMaskOf
 #include <mutex>
 #include <unordered_map>
+
+std::atomic<uint64_t> g_rex_ab_flip{0};  // rex/ab_trial.h
 
 namespace {
 
@@ -336,6 +339,12 @@ bool RexSwitchSetThreadMaskOf(void* native_handle, int preferred, unsigned long 
   return R_SUCCEEDED(svcSetThreadCoreMask(h, preferred, m));
 }
 
+unsigned RexSwitchProcessCores() {
+  u64 m = 0;
+  if (R_FAILED(svcGetInfo(&m, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || (m & 0xF) == 0) return 0x7;
+  return unsigned(m & 0xF);
+}
+
 bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
   Thread* yo = threadGetSelf();
   Handle h = (yo != nullptr) ? yo->handle : CUR_THREAD_HANDLE;
@@ -348,7 +357,10 @@ bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask) {
     }
     h = CUR_THREAD_HANDLE;
   }
-  const u64 m = u64(mask) & 0x7;  // the process's three cores
+  u64 process_mask = 0;  // bit 3 (the system's core) only when asked for, and when the process may use it
+  if (R_FAILED(svcGetInfo(&process_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) || process_mask == 0)
+    process_mask = 0x7;
+  const u64 m = u64(mask) & 0xF & process_mask;
   if (m == 0 || preferred < 0 || !(m & (u64(1) << preferred))) {
     return false;
   }
@@ -441,6 +453,16 @@ void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len
            heap_ok ? "has" : "has NO", block >> 10, heap_total >> 20, size_t(mi.arena) >> 20,
            size_t(mi.uordblks) >> 20, size_t(mi.fordblks) >> 20, size_t(mi.ordblks),
            mirror != nullptr ? "has room" : "is FULL", (long long)threads_now, (long long)threads_cap);
+}
+
+// fnxf_xiii (2026-12-28, thread_event_address_wait; sasrt-nx): threading_posix.cpp's events wait on an address
+// (address_event_core.h); these keep libnx's names out of that file.
+bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns) {
+  const Result rc = svcWaitForAddress((void*)word, ArbitrationType_WaitIfEqual, (s64)(s32)value, ns);
+  return R_VALUE(rc) != KERNELRESULT(TimedOut);
+}
+void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count) {
+  svcSignalToAddress((void*)word, SignalType_Signal, 0, count);
 }
 
 }  // extern "C"

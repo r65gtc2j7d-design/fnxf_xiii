@@ -47,8 +47,23 @@ if(FNXF_XIII_LTO)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-flto=auto> $<$<COMPILE_LANGUAGE:C,CXX>:-fipa-pta>)
     # The link compiles the code: the same level, and the options the results depend on given again (GCC keeps them
     # with each function too): no fused multiply-add (the guest's float results), no outline atomics.
-    add_link_options(-flto=auto ${FNXF_XIII_OPT_FLAG} -fipa-pta -ffp-contract=off -fno-strict-aliasing
+    # perf/exact-cpu: FNXF_XIII_LTO_JOBS (environment, read at configure): the jobs of the link. -flto=auto runs one at a
+    # time on Windows (GCC finds neither a make in PATH nor the number of cores); the parts, so the code, are the same.
+    set(FNXF_XIII_LTO_JOBS "$ENV{FNXF_XIII_LTO_JOBS}")
+    if(NOT FNXF_XIII_LTO_JOBS)
+        set(FNXF_XIII_LTO_JOBS auto)
+    endif()
+    add_link_options(-flto=${FNXF_XIII_LTO_JOBS} ${FNXF_XIII_OPT_FLAG} -fipa-pta -ffp-contract=off -fno-strict-aliasing
                      -mno-outline-atomics)
+endif()
+# perf/exact-cpu (2026-12-31): the frame pointer given up (GCC keeps it by default on AArch64): one instruction less at every call that
+# has a frame, and one more register to hold values in. Nothing but the profilers' call stacks reads the chain it makes
+# (FNXF_XIII_FRAME_POINTER=ON in the environment, for a build whose stacks are to be read).
+if(NOT "$ENV{FNXF_XIII_FRAME_POINTER}" STREQUAL "ON")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fomit-frame-pointer>)
+    if(FNXF_XIII_LTO)
+        add_link_options(-fomit-frame-pointer)
+    endif()
 endif()
 message(STATUS "fnxf_xiii: optimisation ${FNXF_XIII_OPT_FLAG}, link-time optimisation ${FNXF_XIII_LTO}")
 
@@ -127,10 +142,20 @@ set(FNXF_XIII_SOURCES
     src/cpu/fnxf_xiii_native_zlib.cpp
     src/cpu/fnxf_xiii_native_crt.cpp
     src/cpu/fnxf_xiii_native_vmath.cpp
+    src/cpu/fnxf_xiii_native_fight_math.cpp  # perf/exact-cpu: animation keys, bone matrices, ray against box
+    src/cpu/fnxf_xiii_native_scene_loops.cpp  # perf/exact-cpu: draw list buckets, texture slot table
+    src/cpu/fnxf_xiii_ui_walk.cpp  # perf/exact-cpu: interface animations, elements added up once
     src/cpu/fnxf_xiii_native_audio.cpp
     src/cpu/fnxf_xiii_sync_diag.cpp  # fnxf_xiii (2026-10-25): fnxf_xiii_diag_sync_waits
+    src/cpu/fnxf_xiii_task_prefetch.cpp  # perf/exact-cpu (2026-12-30): fnxf_xiii_task_prefetch, a job's memory asked for before it starts
     src/cpu/fnxf_xiii_job_diag.cpp  # fnxf_xiii (2026-10-25): fnxf_xiii_diag_jobs
+    src/cpu/fnxf_xiii_job_helpers.cpp  # perf/exact-cpu: fnxf_xiii_job_helpers_main_core
+    src/cpu/fnxf_xiii_job_levels.cpp  # perf/exact-cpu: fnxf_xiii_native_job_levels, the jobs shared between the threads
+    src/cpu/fnxf_xiii_job_split.cpp  # perf/exact-cpu: fnxf_xiii_job_split
+    src/cpu/fnxf_xiii_object_chain.cpp  # perf/exact-cpu: fnxf_xiii_object_chain, each object's four jobs in a row
     src/cpu/fnxf_xiii_native_locks.cpp  # fnxf_xiii (2026-10-25): fnxf_xiii_native_game_locks
+    src/cpu/fnxf_xiii_contact_queries.cpp  # perf/exact-cpu: fnxf_xiii_shared_contact_queries, the characters' questions to the physics
+    src/cpu/fnxf_xiii_effect_take.cpp  # perf/exact-cpu: fnxf_xiii_native_effect_take, fnxf_xiii_effect_prefetch
     src/cpu/fnxf_xiii_native_vector.cpp  # fnxf_xiii (2026-11-05): fnxf_xiii_native_vector, the byte-vector fill-insert
     src/cpu/fnxf_xiii_mover_diag.cpp  # fnxf_xiii (2026-11-06): fnxf_xiii_diag_block_mover
     src/cpu/fnxf_xiii_parallel_memmove.cpp  # fnxf_xiii (2026-11-06): the game's large memmoves on 3 cores
@@ -242,6 +267,29 @@ rexglue_setup_target(fnxf_xiii GPU_PLUGINS xenos)
 # from it (rexglue_switch.cmake) and keeps its name, fnxf_xiii.nro.
 set_target_properties(fnxf_xiii PROPERTIES SUFFIX ".elf")
 
+# perf/exact-cpu (2026-12-29): FNXF_XIII_HOT_ORDER (the environment's FNXF_XIII_HOT_ORDER=ON, for a link-time optimised
+# build with a profile; off until measured): the functions app/hot_order.txt names (tools/hot_order.py: the ones the console's
+# profiler found busiest) are laid out first, side by side, instead of over the 5 MB of everything the profile calls hot.
+# Placement only: the same functions, compiled the same way. .crt0 stays at the program's start, as in libnx's script.
+set(FNXF_XIII_HOT_ORDER "$ENV{FNXF_XIII_HOT_ORDER}")
+if(FNXF_XIII_HOT_ORDER STREQUAL "")
+    set(FNXF_XIII_HOT_ORDER OFF)
+endif()
+if(FNXF_XIII_HOT_ORDER AND FNXF_XIII_LTO AND FNXF_XIII_PGO STREQUAL "use")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/hot_order.txt" _fnxf_hot)
+    set(_fnxf_order ".text :\n{\n\tKEEP (*(.crt0))\n")
+    foreach(_f IN LISTS _fnxf_hot)
+        string(APPEND _fnxf_order "\t*(.text.hot.${_f} .text.hot.${_f}.* .text.${_f} .text.${_f}.*)\n")
+    endforeach()
+    string(APPEND _fnxf_order "}\n")
+    file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/hot_order.ld" CONTENT "${_fnxf_order}" @ONLY)
+    target_link_options(fnxf_xiii PRIVATE -ffunction-sections "-Wl,--section-ordering-file=${CMAKE_BINARY_DIR}/hot_order.ld")
+    set_property(TARGET fnxf_xiii APPEND PROPERTY LINK_DEPENDS "${CMAKE_BINARY_DIR}/hot_order.ld")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/hot_order.txt")
+    list(LENGTH _fnxf_hot _fnxf_hot_n)
+    message(STATUS "fnxf_xiii: FNXF_XIII_HOT_ORDER: ${_fnxf_hot_n} functions placed first")
+endif()
+
 if(TARGET rexcore)
     target_compile_definitions(rexcore PRIVATE REX_SWITCH_FALLBACK_EXE="/switch/fnxf_xiii/fnxf_xiii.nro")
 endif()
@@ -269,6 +317,25 @@ if(FNXF_XIII_PORTABLE_FP)
         endif()
     endforeach()
     message(STATUS "fnxf_xiii: FNXF_XIII_PORTABLE_FP: the portable instruction helpers (diagnostic)")
+endif()
+
+# perf/exact-cpu (2026-12-29): build_switch.py --plain-reads: the recompiled game code reads the game's memory with plain
+# reads, not volatile ones (tools/plain_reads.py: what keeps volatile reads, and why). The app's own sources keep them.
+option(FNXF_XIII_PLAIN_READS "Plain reads of the game's memory in the recompiled code" OFF)
+if(FNXF_XIII_PLAIN_READS AND TARGET fnxf_xiii_recomp)
+    target_compile_definitions(fnxf_xiii_recomp PRIVATE REX_PLAIN_READS=1)
+    message(STATUS "fnxf_xiii: FNXF_XIII_PLAIN_READS: plain reads of the game's memory")
+endif()
+
+# perf/exact-cpu (2026-12-29): build_switch.py --mem-sim: a diagnostic build that shows the game code's memory accesses to a
+# model of the caches (src/cpu/fnxf_xiii_mem_sim.cpp).
+option(FNXF_XIII_MEM_SIM "The game's memory accesses shown to a model of the caches (diagnostic)" OFF)
+if(FNXF_XIII_MEM_SIM AND TARGET fnxf_xiii_recomp)
+    target_compile_options(fnxf_xiii_recomp PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/fnxf_xiii_mem_sim.h")
+    target_sources(fnxf_xiii PRIVATE src/cpu/fnxf_xiii_mem_sim.cpp src/cpu/fnxf_xiii_job_check.cpp)
+    target_compile_definitions(fnxf_xiii PRIVATE FNXF_XIII_MEM_SIM=1)
+    target_compile_definitions(fnxf_xiii_recomp PRIVATE REX_STACK_POINTER_CHECK=1)  # tools/stack_pointer.py: proof checked as it runs
+    message(STATUS "fnxf_xiii: FNXF_XIII_MEM_SIM: memory accesses shown to a model of the caches")
 endif()
 
 target_include_directories(fnxf_xiii PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${REXSDK_DIR}/src/core"

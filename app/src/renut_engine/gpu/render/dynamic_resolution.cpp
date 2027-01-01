@@ -138,8 +138,8 @@ float BudgetMs() {
   const uint64_t period = fnxf_xiii::display_sync::RefreshPeriodNs();
   const double refresh_ms = period ? double(period) / 1e6 : 1000.0 / 60.0;
   // The game's own lock (fnxf_xiii_frame_interval 0) is 30 fps: 2 refreshes.
-  const uint32_t vblanks = fnxf_xiii::frame_interval::GameLockOff() ? fnxf_xiii::frame_interval::GameVblanks() : 2u;
-  return float(refresh_ms * double(std::max(vblanks, 1u)));
+  const double vblanks = fnxf_xiii::frame_interval::GameLockOff() ? fnxf_xiii::frame_interval::VblanksAFrame() : 2.0;
+  return float(refresh_ms * std::max(vblanks, 1.0));
 }
 
 // fnxf_xiii (2026-12-02): a mode's range. 'page_h' the page's resolution (the scene's own when it is not below it

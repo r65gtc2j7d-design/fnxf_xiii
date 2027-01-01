@@ -20,6 +20,8 @@
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/compile_notice.h"  // fnxf_xiii (2026-10-22)
 #include "renut_engine/gpu/backend/achievement_popup.h"
+#include "renut_engine/gpu/backend/game_menu.h"
+#include "renut_engine/gpu/render/fgen.h"
 #include <cmath>  // fnxf_xiii (2026-10-23)
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/render/draw.h"
@@ -67,6 +69,7 @@ REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-25): sdk/src/syst
 
 #if defined(__SWITCH__)
 extern "C" void RexSwitchPerfResolution(unsigned w, unsigned h);  // sdk/src/ui/switch_perf.cpp
+extern "C" void RexSwitchPresentKind(int kind);                  // sdk/src/ui/switch_perf.cpp
 extern "C" void RexStallDumpNote(const char *note);               // sdk/src/ui/switch_perf.cpp
 #endif
 REXCVAR_DECLARE(int32_t, fnxf_xiii_renut_upscale_filter);  // render/draw.cpp
@@ -82,14 +85,17 @@ namespace {
 // renut_vsync onto the swapchain (both backends start with it on). Vulkan
 // makes the change by recreating the swapchain, which needsResize asks for.
 // fnxf_xiii (2026-10-25): and the frame interval (frame_interval.h: the boot menu's, 1 while a movie plays).
-void ApplyVsync(VideoState &s) {
+// 'generated' (perf/exact-cpu, 2026-12-31, fnxf_xiii_frame_generation): two images this frame, a refresh each.
+void ApplyVsync(VideoState &s, bool generated) {
   static uint32_t applied = 1;
-  const uint32_t interval = fnxf_xiii::frame_interval::SwapInterval(REXCVAR_GET(renut_vsync));
+  const uint32_t interval = generated ? 1u
+                                      : fnxf_xiii::frame_interval::SwapInterval(REXCVAR_GET(renut_vsync),
+                                                                               fnxf_xiii::frame_timing::Presenting());
   if (interval == applied)
     return;
   s.swap_chain->setSwapInterval(interval);
   applied = interval;
-  if (REXCVAR_GET(log_diagnostics)) RGPU_INFO("Swap interval {}", interval);
+  if (REXCVAR_GET(log_diagnostics) && !fnxf_xiii::frame_interval::Forty()) RGPU_INFO("Swap interval {}", interval);
 }
 
 void RebuildSwapChain(VideoState &s) {
@@ -152,14 +158,52 @@ struct GameGamma {
   std::unique_ptr<plume::RenderTextureView> view;
   uint32_t slot = kInvalidDescriptor;
   float param = 0.0f;  // UtilityPush::param1 of the scan-outs: the slot as raw bits, 0 = no ramp
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_present_copy)
+  uint32_t checked = 0;   // the version 'neutral' is about
+  bool neutral = false;   // the ramp gives every 8-bit value back
+  bool plain = false;     // this frame: such a ramp left out, the frame copied
 };
 GameGamma g_gamma;
 
+// perf/exact-cpu (2026-12-29): whether an 8-bit output rounds every entry back to its own index: entry / 1023 x 255 nearer
+// to i than 0.4 (a linear 10-bit ramp is within 0.125). The ramp's lookup then changes no byte.
+bool NeutralRamp(const std::array<uint16_t, 768> &ramp) {
+  for (uint32_t c = 0; c < 3; ++c)
+    for (int32_t i = 0; i < 256; ++i)
+      if (std::abs(int32_t(ramp[c * 256 + i]) * 255 - i * 1023) * 5 >= 1023 * 2)
+        return false;
+  return true;
+}
+
+// The frame shown texel for texel from 8-bit channels, with nothing but the ramp between it and the output.
+bool PlainFrame(const VideoState &s, const PresentImage *image) {
+#if defined(PLUME_DEKO3D)
+  if (!image || !image->texture || image->gamma > 0.0f || s.output_gamma != 1.0f || !s.present_copy_pipeline ||
+      !IsDeko3D() || !fnxf_xiii::renut_gpu::PresentCopyOn())
+    return false;
+  const uint32_t w = image->source_width ? image->source_width : image->width;
+  const uint32_t h = image->source_height ? image->source_height : image->height;
+  if (w != s.swap_chain->getWidth() || h != s.swap_chain->getHeight())
+    return false;
+  const auto *t = static_cast<const plume::Deko3DTexture *>(image->texture);
+  return t->valid && (t->desc.format == plume::RenderFormat::R8G8B8A8_UNORM ||
+                      t->desc.format == plume::RenderFormat::R8G8B8A8_TYPELESS ||
+                      t->desc.format == plume::RenderFormat::B8G8R8A8_UNORM);
+#else
+  (void)s;
+  (void)image;
+  return false;
+#endif
+}
+
 // Before the frame's passes (a copy may not be recorded inside one). Caller holds s.mutex.
-void PrepareGameGammaLocked(VideoState &s) {
+void PrepareGameGammaLocked(VideoState &s, const PresentImage *image) {
   g_gamma.param = 0.0f;
+  const bool plain = PlainFrame(s, image);
+  g_gamma.plain = plain;
   if (!REXCVAR_GET(fnxf_xiii_renut_game_gamma))
     return;
+  g_gamma.plain = false;
   std::array<uint16_t, 768> ramp;
   uint32_t version;
   {
@@ -167,7 +211,24 @@ void PrepareGameGammaLocked(VideoState &s) {
     ramp = g_gamma.ramp;
     version = g_gamma.version;
   }
-  if (!version || !Video::EnsureCommandListLocked())
+  if (!version) {
+    g_gamma.plain = plain;
+    return;
+  }
+  if (plain) {
+    if (g_gamma.checked != version) {
+      g_gamma.checked = version;
+      g_gamma.neutral = NeutralRamp(ramp);
+      REXLOG_INFO("[renut] game gamma ramp {} (fnxf_xiii_deko3d_present_copy): [64]={} [128]={} [192]={}",
+                  g_gamma.neutral ? "changes no 8-bit value: frames copied to the display" : "applied", ramp[64],
+                  ramp[128], ramp[192]);
+    }
+    if (g_gamma.neutral) {
+      g_gamma.plain = true;
+      return;
+    }
+  }
+  if (!Video::EnsureCommandListLocked())
     return;
   constexpr plume::RenderFormat kFormat = plume::RenderFormat::R32G32B32A32_FLOAT;
   if (!g_gamma.texture) {
@@ -238,7 +299,7 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
   // menu's Upscaler (fnxf_xiii_renut_upscale_filter 1 Lanczos-2, 3 FSR 1's EASU); the rest bilinear.
   plume::RenderPipeline *pipeline = s.present_pipeline.get();
   if (vp.width > float(src_w) * 1.05f && image.gamma <= 0.0f) {
-    static const int32_t setting = REXCVAR_GET(fnxf_xiii_renut_upscale_filter);
+    const int32_t setting = REXCVAR_GET(fnxf_xiii_renut_upscale_filter);
     // fnxf_xiii (2026-11-08): prerendered movies always with Lanczos-2 (FSR 1 gave them random hitches).
     const int32_t filter = setting == 3 && fnxf_xiii::frame_interval::MoviePlaying() ? 1 : setting;
     if (filter == 1 && s.present_lanczos_pipeline)
@@ -246,6 +307,10 @@ void RecordScanOut(VideoState &s, const PresentImage &image, uint32_t out_w, uin
     else if (filter == 3 && s.present_easu_pipeline)
       pipeline = s.present_easu_pipeline.get();
   }
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_present_copy): the frame as it is (PrepareGameGammaLocked).
+  if (pipeline == s.present_pipeline.get() && g_gamma.plain && image.gamma <= 0.0f && vp.width == float(src_w) &&
+      vp.height == float(src_h) && fit.visible[0] == 1.0f && fit.visible[1] == 1.0f)
+    pipeline = s.present_copy_pipeline.get();
   cmd->setPipeline(pipeline);
   cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
   cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
@@ -430,6 +495,47 @@ bool DiagTextureImageLocked(PresentImage &out) {
 // fnxf_xiii (2026-10-22): Video::LastOutputSize.
 std::atomic<uint64_t> g_last_output_size{0};
 
+// perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation): the generated image, drawn and presented before the frame's own
+// (which is acquired once this one is queued: the window hands out one buffer at a time).
+bool PresentGeneratedLocked(VideoState &s, const PresentImage &image) {
+  uint32_t index = 0;
+  {
+    render_thread::WaitScope wait;
+    if (!s.swap_chain->acquireTexture(s.acquire_semaphores[s.frame].get(), &index))
+      return false;
+  }
+  if (index >= s.swap_framebuffers.size() || !Video::EnsureCommandListLocked())
+    return false;
+  plume::RenderCommandList *cmd = s.command_list;
+  plume::RenderTexture *back = s.swap_chain->getTexture(index);
+  const uint32_t w = s.swap_chain->getWidth(), h = s.swap_chain->getHeight();
+  plume::RenderTextureBarrier in[2] = {
+      plume::RenderTextureBarrier(image.texture, plume::RenderTextureLayout::SHADER_READ),
+      plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE)};
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS, nullptr, 0, in, 2);
+  if (image.layout)
+    *image.layout = plume::RenderTextureLayout::SHADER_READ;
+  cmd->setFramebuffer(s.swap_framebuffers[index].get());
+  fgen::DrawLocked(s, cmd, image.descriptor);
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(w), float(h)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(w), int32_t(h)));
+  compile_notice::DrawLocked(s, cmd, w, h);
+  achievement_popup::DrawLocked(s, cmd, w, h, 0, 0, compile_notice::BottomLocked());
+  game_menu::DrawLocked(s, cmd, w, h);
+  cmd->setFramebuffer(nullptr);
+  cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
+                plume::RenderTextureBarrier(back, plume::RenderTextureLayout::PRESENT));
+  // Presented whatever happens (an acquired buffer has to go back); not sent first, it would only be shown sooner than drawn.
+  if (!Video::SubmitForPresentLocked())
+    RGPU_WARN("[fgen] the frame could not be cut for its generated image");
+  render_thread::WaitScope wait;
+#if defined(__SWITCH__)
+  RexSwitchPresentKind(fgen::PresentKind(true));
+#endif
+  plume::RenderCommandSemaphore *waits[] = {s.present_semaphores[index].get()};
+  return s.swap_chain->present(index, waits, 1);
+}
+
 // Records the back-buffer pass and presents. Caller holds s.mutex.
 void PresentLocked(VideoState &s, const PresentImage *image) {
   // Logs, once, why the GPU stopped if an earlier submission faulted.
@@ -437,8 +543,24 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   PresentImage diag_image;
   if (image && DiagTextureImageLocked(diag_image))
     image = &diag_image;
-  ApplyVsync(s);
+  // perf/exact-cpu (2026-12-31, fnxf_xiii_frame_generation): an image between the last one and this one (render/fgen.h): only
+  // at two refreshes a frame, and a picture shown as it is.
+  const bool scan_plain = image && image->texture && image->descriptor != kInvalidDescriptor && PlainFrame(s, image);
+  const bool generate = fgen::Mode() && scan_plain && !fnxf_xiii::frame_interval::MoviePlaying() &&
+                        fnxf_xiii::frame_interval::VblanksAFrame() == 2.0 &&
+                        fgen::ReadyLocked(s.swap_chain->getWidth(), s.swap_chain->getHeight());
+  ApplyVsync(s, generate);
 #if defined(PLUME_DEKO3D)
+  if (IsDeko3D()) {
+    static uint32_t images = kFramesInFlight + 1;
+    // (For the whole run where it can be turned on: made again in play, the window refused the next image and the game stopped.)
+    const uint32_t want = kFramesInFlight + (fgen::Ready() ? 2 : 1);
+    if (want != images) {
+      images = want;
+      plume::Deko3DSetSwapChainImages(s.swap_chain.get(), want);
+      s.resize_requested.store(true, std::memory_order_release);
+    }
+  }
   // fnxf_xiii (2026-11-07, fnxf_xiii_test_output_1080p): the window at the output's size (1920x1080 docked).
   if (IsDeko3D()) {
     static bool applied_1080p = false;
@@ -451,7 +573,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
 #endif
   if (s.swap_chain->needsResize() || s.resize_requested.exchange(false, std::memory_order_acq_rel))
     RebuildSwapChain(s);
-  PrepareGameGammaLocked(s);     // fnxf_xiii (2026-10-20, fnxf_xiii_renut_game_gamma)
+  PrepareGameGammaLocked(s, image);  // fnxf_xiii (2026-10-20, fnxf_xiii_renut_game_gamma)
   ServeCaptureLocked(s, image);  // fnxf_xiii: test captures (fnxf_xiii_renut_capture.h)
   if (s.swap_framebuffers.empty()) {
     // Minimized or failed resize: keep the frame ring moving without a present.
@@ -459,6 +581,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
       detail::SubmitAndAdvance(s, nullptr, nullptr);
     return;
   }
+
+  const bool generated = generate && PresentGeneratedLocked(s, *image);
+  fgen::NotePresentedLocked(generated);
 
   namespace ft = fnxf_xiii::frame_timing;  // fnxf_xiii (2026-11-05): the stages against the refresh (frame_timing.h)
   const uint64_t timed_swap = ft::Presenting();
@@ -542,7 +667,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   if (!covers)
     cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
-  if (scan_out)
+  if (scan_out && !(generated && fgen::OnlyGenerated() && fgen::DrawLocked(s, cmd, image->descriptor)))
     RecordScanOut(s, *image, out_w, out_h);
   // fnxf_xiii (2026-10-23): the picture's top left on the output, for the achievement popup.
   int32_t picture_x = 0, picture_y = 0;
@@ -559,6 +684,7 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   const bool notice = compile_notice::DrawLocked(s, cmd, out_w, out_h);
   // fnxf_xiii (2026-10-23): "Achievement unlocked", at the picture's top left (below the notice when it is up).
   achievement_popup::DrawLocked(s, cmd, out_w, out_h, picture_x, picture_y, compile_notice::BottomLocked());
+  game_menu::DrawLocked(s, cmd, out_w, out_h);  // perf/exact-cpu (2026-12-31): the settings menu in play
 
   cmd->setFramebuffer(nullptr);
   cmd->barriers(plume::RenderBarrierStage::GRAPHICS,
@@ -572,6 +698,9 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
   {
     // With vsync the present can hold until the display takes a frame.
     render_thread::WaitScope wait;
+#if defined(__SWITCH__)
+    RexSwitchPresentKind(generated ? fgen::PresentKind(false) : 0);
+#endif
     presented = s.swap_chain->present(image_index, waits, 1);
   }
   ft::Mark(timed_swap, ft::kPresented);

@@ -723,6 +723,9 @@ extern "C" REX_FUNC(sub_828A2258) {
 // fnxf_xiii (2026-11-02, diag12): the functions a floor cast runs (its static call tree, sub_828A2258 down; the
 // two native vmath ones excepted), each traced while a traced cast runs on this thread: depth, name, caller,
 // r3..r7, f1..f3 in, r3 and f1 out (at most 1500 calls a cast).
+namespace fnxf_xiii::fight_math {
+void RayBox(PPCContext& __restrict ctx, uint8_t* base);  // fnxf_xiii_native_fight_math.cpp
+}
 namespace {
 void CastTraceLine(const char *name, int depth, uint32_t lr, const uint32_t (&in)[5], const double (&fin)[3], uint32_t r3,
                    double f1) {
@@ -734,18 +737,19 @@ void CastTraceLine(const char *name, int depth, uint32_t lr, const uint32_t (&in
 }
 }  // namespace
 
-#define FNXF_CAST_TRACE(addr)                                                                     \
+#define FNXF_CAST_TRACE(addr) FNXF_CAST_TRACE_OF(addr, __imp__sub_##addr)
+#define FNXF_CAST_TRACE_OF(addr, call)                                                            \
   REX_EXTERN(__imp__sub_##addr);                                                                  \
   extern "C" REX_FUNC(sub_##addr) {                                                               \
     if (!t_cast_trace) {                                                                          \
-      __imp__sub_##addr(ctx, base);                                                               \
+      call(ctx, base);                                                                            \
       return;                                                                                     \
     }                                                                                             \
     const uint32_t in[5] = {ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32};           \
     const double fin[3] = {ctx.f1.f64, ctx.f2.f64, ctx.f3.f64};                                   \
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);                                            \
     const int depth = t_cast_depth++;                                                             \
-    __imp__sub_##addr(ctx, base);                                                                 \
+    call(ctx, base);                                                                              \
     t_cast_depth = depth;                                                                         \
     CastTraceLine("sub_" #addr, depth, lr, in, fin, ctx.r3.u32, ctx.f1.f64);                      \
   }
@@ -771,7 +775,7 @@ FNXF_CAST_TRACE(828A96B0)
 FNXF_CAST_TRACE(828B7090)
 FNXF_CAST_TRACE(828B4ED0)
 FNXF_CAST_TRACE(828B42A0)
-FNXF_CAST_TRACE(828B3F90)
+FNXF_CAST_TRACE_OF(828B3F90, fnxf_xiii::fight_math::RayBox)  // the original, or fnxf_xiii_native_fight_math.h's
 FNXF_CAST_TRACE(828B6FE8)
 FNXF_CAST_TRACE(828B68C0)
 FNXF_CAST_TRACE(828FC2A0)

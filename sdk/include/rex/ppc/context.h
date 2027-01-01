@@ -343,11 +343,33 @@ using PPCFPSCRRegister = rex::ppc::FPSCRRegister;
 // PPCContext Structure
 //=============================================================================
 
+// perf/exact-cpu (2026-12-30), tools/task_prefetch.py: a place that writes down the address it uses while ctx.task_touched is
+// set, to know what a job of the game reads (cpu/fnxf_xiii_task_prefetch.cpp); one load and one branch not taken otherwise. The
+// buffer is 256 KB on a 512 KB boundary: at its end the last words are written again and again. Two words each time (2026-12-31): the
+// address, and the low half of where the code is (the register is put on the stack for it: none is taken from the path that notes nothing).
+// One asm statement: the compiler
+// sees no branch, and its profile still fits. (tbnz reaches 32 KB, less than the largest functions: it stays beside its target.)
+#if defined(__aarch64__)
+#define REX_TASK_TOUCH(address)                                                                       \
+  {                                                                                                   \
+    uint32_t* tt_at = ctx.task_touched;                                                               \
+    asm volatile("cbnz %0, 1f\n2:\n\t.subsection 1\n1:\tstr %w2, [%0], #4\n\t"                      \
+                 "str %x2, [sp, #-16]!\n\tadr %x2, 2b\n\tstr %w2, [%0], #4\n\tldr %x2, [sp], #16\n\t" \
+                 "tbnz %0, #18, 3f\n\tstr %0, %1\n3:\tb 2b\n\t.previous"                              \
+                 : "+r"(tt_at), "+m"(ctx.task_touched)                                                \
+                 : "r"(uint32_t(address)));                                                           \
+  }
+#else
+#define REX_TASK_TOUCH(address)
+#endif
+
 struct alignas(0x40) PPCContext {
   PPCRegister r3;
   PPCRegister r0;
   PPCRegister r1;
-  PPCRegister r2;
+  // perf/exact-cpu (2026-12-30): REX_TASK_TOUCH, null: notes nothing. (2026-12-31) Beside the registers every call uses: at the end
+  // of the context its line was often out of the first cache (0.7 % of the main thread's time in a fight, version 34's profile).
+  uint32_t* task_touched = nullptr;
   PPCRegister r4;
   PPCRegister r5;
   PPCRegister r6;
@@ -358,6 +380,7 @@ struct alignas(0x40) PPCContext {
   PPCRegister r11;
   PPCRegister r12;
   PPCRegister r13;
+  PPCRegister r2;  // (never used by a game's code: it had the place of task_touched)
   PPCRegister r14;
   PPCRegister r15;
   PPCRegister r16;
@@ -573,6 +596,7 @@ struct alignas(0x40) PPCContext {
   // copied and copied back only repeats a few counts. Zero in a new thread's context (value-initialised).
   static constexpr size_t kHostCounters = 64;
   uint32_t host_counters[kHostCounters];
+
 
   //--- Non-volatile register save/restore --------
   // Layout: r14-r31 (144) | f14-f31 (144) | v14-v31 (288) | v64-v127 (1024)

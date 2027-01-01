@@ -20,6 +20,7 @@
 REXCVAR_DECLARE(bool, log_diagnostics);  // fnxf_xiii (2026-10-26): sdk/src/system/xobject.cpp
 #if REX_PLATFORM_SWITCH
 extern "C" void RexSwitchStackWatermarks(bool on);  // fnxf_xiii (2026-10-26): sdk/src/core/threading_posix.cpp
+extern "C" void RexSwitchPerfAsyncPresentHold(int hold);  // fnxf_xiii (2026-12-28): sdk/src/ui/switch_perf.cpp
 #endif
 
 #include "cpu/fnxf_xiii_enhancements.h"
@@ -43,6 +44,8 @@ extern "C" void RexSwitchStackWatermarks(bool on);  // fnxf_xiii (2026-10-26): s
 #endif
 #endif
 
+extern "C" void FnxfXiiiReverbStart();  // cpu/fnxf_xiii_native_audio.cpp
+
 class FnxfXiiiApp : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
@@ -53,6 +56,10 @@ class FnxfXiiiApp : public rex::ReXApp {
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
     fnxf_xiii::romfs::Preload();  // fnxf_xiii (2026-11-09): the NRO's romfs into RAM, the NRO file closed
+#if REX_PLATFORM_SWITCH
+    // fnxf_xiii (2026-12-28, fnxf_xiii_async_present): not over the boot menu and the shader pre-pass (their own screen).
+    RexSwitchPerfAsyncPresentHold(1);
+#endif
 #if REX_PLATFORM_SWITCH && FNXF_XIII_RENUT_RENDERER
     // fnxf_xiii (2026-10-26): the memory report's heap sites (renut::nxs::HeapSitesReport), from here on: before the
     // shader store, the DKSH cache and the rest of the start-up's big blocks.
@@ -95,6 +102,9 @@ class FnxfXiiiApp : public rex::ReXApp {
     fnxf_xiii::LayoutsInit();
     fnxf_xiii::SwitchButtonsInit();  // fnxf_xiii (2026-10-25): the controller picture
     fnxf_xiii::TextureSourcesInit();
+#if REX_PLATFORM_SWITCH
+    RexSwitchPerfAsyncPresentHold(0);
+#endif
   }
 
 #if FNXF_XIII_RENUT_RENDERER
@@ -106,6 +116,7 @@ class FnxfXiiiApp : public rex::ReXApp {
 
   void OnPostSetup() override {
     fnxf_xiii::LogEnhancements();
+    FnxfXiiiReverbStart();  // cpu/fnxf_xiii_native_audio.cpp
     fnxf_xiii::profiler::Start();  // fnxf_xiii (2026-10-24): the Switch CPU profiler, when fnxf_xiii_cpu_profiler asks for it
   }
 

@@ -26,6 +26,7 @@
 #include "renut_engine/gpu/fnxf_xiii_renut_tuning.h"
 #include "renut_engine/gpu/render/draw.h"  // fnxf_xiii (2026-10-20): ChainHint
 
+#include <rex/ab_trial.h>
 #include <rex/cvar.h>
 
 // fnxf_xiii (2026-10-20): sa2-nx's chain reuse (render/draw.cpp, fnxf_xiii_renut_chain_reuse) for the replayed draws too.
@@ -492,7 +493,8 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   const u32 previous_predication = SetReplayPredicationLocked(predication);
   // fnxf_xiii (2026-10-20, fnxf_xiii_renut_chain_reuse_replays): this replay's last draw's hint number and the chunks its ops
   // applied since then (draw.h ChainHint). A nested run's draws take numbers too, so the draw after it marks every chunk.
-  static const bool hints = REXCVAR_GET(fnxf_xiii_renut_chain_reuse_replays);
+  static const bool hints_on = REXCVAR_GET(fnxf_xiii_renut_chain_reuse_replays);
+  const bool hints = hints_on != RexAbFlipped(kRexAbChainReplays);
   uint64_t hint_last = 0, hint_plain = 0;
   for (const Op &op : buffer.ops) {
     ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty);
@@ -528,7 +530,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
                        op.stencil);
       break;
     case OpKind::Resolve:
-      ResolveStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
+      ResolveStateLocked(ResolveSourceVa(state, op.flags), op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
                          op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
                          op.dest_level, op.dest_slice, op.has_color ? op.color : nullptr,
                          op.depth, op.stencil);

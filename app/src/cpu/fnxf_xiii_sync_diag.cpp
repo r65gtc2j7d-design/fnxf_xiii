@@ -264,6 +264,24 @@ bool On() {
   return on;
 }
 
+#if defined(__SWITCH__)
+}  // namespace
+// fnxf_xiii_spin_barrier.cpp (fnxf_xiii_native_effect_queue)
+bool FnxfXiiiEffectQueueOn();
+void FnxfXiiiEffectQueueWait(uint8_t *base, uint32_t queue);
+namespace {
+#endif
+
+void BarrierWait(PPCContext &ctx, uint8_t *base) {
+#if defined(__SWITCH__)
+  if (FnxfXiiiEffectQueueOn()) {
+    FnxfXiiiEffectQueueWait(base, ctx.r3.u32);
+    return;
+  }
+#endif
+  __imp__sub_8278F2F0(ctx, base);
+}
+
 thread_local int64_t t_barrier_return = 0;  // when this thread last left sub_8278F2F0
 
 template <typename Fn>
@@ -318,15 +336,35 @@ void FnxfXiiiSyncDiagBare(uint32_t lock, uint32_t handle, uint32_t lr, uint64_t 
   MaybeReport(NowNs());
 }
 
+// cpu/fnxf_xiii_job_diag.cpp (fnxf_xiii_diag_job_trace)
+bool FnxfXiiiJobTraceOn();
+int64_t FnxfXiiiJobTraceNow();
+void FnxfXiiiJobTraceWait(char kind, int64_t begin, uint32_t detail);
+
 extern "C" REX_FUNC(sub_8278F2F0) {
-  if (!On()) {
-    __imp__sub_8278F2F0(ctx, base);
+  if (FnxfXiiiJobTraceOn()) [[unlikely]] {
+    const uint32_t lr = uint32_t(ctx.lr);
+    const int64_t begin = FnxfXiiiJobTraceNow();
+    BarrierWait(ctx, base);
+    FnxfXiiiJobTraceWait('B', begin, lr);
     return;
   }
-  Timed(kBarrier, ctx, [&] { __imp__sub_8278F2F0(ctx, base); });
+  if (!On()) {
+    BarrierWait(ctx, base);
+    return;
+  }
+  Timed(kBarrier, ctx, [&] { BarrierWait(ctx, base); });
 }
 
+void FnxfXiiiJobWaitYield();  // cpu/fnxf_xiii_job_helpers.cpp
 extern "C" REX_FUNC(sub_82795548) {
+  FnxfXiiiJobWaitYield();
+  if (FnxfXiiiJobTraceOn()) [[unlikely]] {
+    const int64_t begin = FnxfXiiiJobTraceNow();
+    __imp__sub_82795548(ctx, base);
+    FnxfXiiiJobTraceWait('Y', begin, 0);
+    return;
+  }
   if (!On()) {
     __imp__sub_82795548(ctx, base);
     return;

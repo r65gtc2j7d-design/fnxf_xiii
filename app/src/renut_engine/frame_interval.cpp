@@ -26,8 +26,12 @@ REXCVAR_DEFINE_INT32(fnxf_xiii_frame_interval, 0, "Game/Enhancements",
                      "The frame rate as display refreshes a frame (the boot menu's \"Frame interval\"): 1 = every "
                      "refresh (60 fps at 60 Hz), 2 = every second (30), 3 (20), 4 (15); the game's own 30 fps lock is "
                      "removed; a prerendered movie plays at 30 fps (the display's swap interval 2). 0 = the game's lock "
-                     "as before")
-    .range(0, 4);
+                     "as before. 5 = 40 fps at 60 Hz (1 and 2 refreshes in turn)")
+    .range(0, 5);
+// perf/exact-cpu (2026-12-31)
+REXCVAR_DEFINE_INT32(fnxf_xiii_diag_forty_phase, 0, "fnxf_xiii",
+                     "Diagnostic: 40 fps, the display's 1 and 2 refreshes taken the other way round from the game's (1)")
+    .range(0, 1);
 
 namespace rex::system {
 int OpenMovieFiles();  // sdk/src/system/xfile.cpp
@@ -37,7 +41,12 @@ namespace fnxf_xiii::frame_interval {
 
 namespace {
 int Setting() {
-  return std::clamp(REXCVAR_GET(fnxf_xiii_frame_interval), 0, 4);
+  return std::clamp(REXCVAR_GET(fnxf_xiii_frame_interval), 0, kForty);
+}
+// The refreshes of the frame Swap 'swap' ends.
+uint32_t Refreshes(uint64_t swap) {
+  const int n = Setting();
+  return n == kForty ? 1u + uint32_t(swap & 1u) : uint32_t(std::max(n, 1));
 }
 
 // fnxf_xiii (2026-10-29): a display at 60 Hz (59-61): a movie paced by the display's swap interval 2 (below).
@@ -102,15 +111,21 @@ bool GameLockOff() {
   return Setting() != 0;
 }
 
-uint32_t GameVblanks() {
+bool Forty() { return Setting() == kForty; }
+
+uint32_t GameVblanks() { return GameVblanks(0); }
+
+double VblanksAFrame() { return Forty() && !MoviePlaying() ? 1.5 : double(GameVblanks()); }
+
+uint32_t GameVblanks(uint64_t swap) {
   // fnxf_xiii (2026-10-29): movies: 1 vblank a frame. At 60 Hz the display's swap interval 2 holds the game to 30
   // fps; at another refresh it runs at the display's rate (above).
   if (MoviePlaying())
     return 1u;
-  return uint32_t(std::max(Setting(), 1));
+  return Refreshes(swap);
 }
 
-uint32_t SwapInterval(bool vsync) {
+uint32_t SwapInterval(bool vsync, uint64_t swap) {
   // fnxf_xiii (2026-10-29): while a movie plays, every second refresh on a 60 Hz display, every refresh on another
   // (above).
   if (Setting() != 0 && MoviePlaying()) {
@@ -122,7 +137,7 @@ uint32_t SwapInterval(bool vsync) {
   // finished near a refresh was shown at that one or the next by chance: uneven frames when the game was fast (a
   // higher CPU clock made it worse). Checked on the console: frame pacing even at the higher CPU clock.
   if (Setting() != 0)
-    return uint32_t(Setting());
+    return Refreshes(swap + uint64_t(REXCVAR_GET(fnxf_xiii_diag_forty_phase)));
   return vsync ? 1u : 0u;
 }
 

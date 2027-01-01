@@ -30,6 +30,7 @@
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/compile_notice.h"  // fnxf_xiii (2026-10-22)
+#include "renut_engine/gpu/backend/game_menu.h"
 #include "renut_engine/gpu/backend/achievement_popup.h"  // fnxf_xiii (2026-10-23)
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/log.h"
@@ -41,6 +42,8 @@
 #include "renut_engine/gpu/fnxf_xiii_renut_tuning.h"
 #include "renut_engine/gpu/fnxf_xiii_renut_record.h"  // fnxf_xiii (package 28b): fnxf_xiii_renut_record_worker
 #include <rex/frame_latency.h>  // fnxf_xiii (2026-10-20): the latency probe's "input -> GPU done"
+#include <rex/ab_trial.h>  // perf/exact-cpu (2026-12-29)
+#include "renut_engine/gpu/render/textures.h"  // TextureFillsWaitingLocked
 #include "renut_engine/frame_timing.h"  // fnxf_xiii (2026-11-05): the frame's pieces (fnxf_xiii_diag_vsync_timing)
 
 namespace renut::gpu {
@@ -66,6 +69,9 @@ void NoteGpuWaitMsLocked(double ms);  // fnxf_xiii (2026-10-27): render/draw.cpp
 #if defined(PLUME_DEKO3D)  // fnxf_xiii (2026-10-17): the deko3d back end's (2026-10-23: GLSL, gpu.cmake renut_host_shader)
 #include "host_shaders/depth_resolve_ms_ps.deko3d.h"
 #include "host_shaders/depth_resolve_ps.deko3d.h"
+#include "host_shaders/depth_words_ps.deko3d.h"
+#include "host_shaders/shadow_gather_check_ps.deko3d.h"
+#include "host_shaders/present_copy_ps.deko3d.h"
 #include "host_shaders/present_ps.deko3d.h"
 #include "host_shaders/present_vs.deko3d.h"
 #include "host_shaders/rectangle_list_gs.deko3d.h"
@@ -75,6 +81,9 @@ void NoteGpuWaitMsLocked(double ms);  // fnxf_xiii (2026-10-27): render/draw.cpp
 #include "host_shaders/texture_mip_ps.deko3d.h"
 #include "host_shaders/resolve_copy_ps.deko3d.h"
 #include "host_shaders/resolve_copy_ms_ps.deko3d.h"
+#include "host_shaders/resolve_pair_ps.deko3d.h"
+#include "host_shaders/lanczos2_table_ps.deko3d.h"  // perf/exact-cpu (2026-12-31): fnxf_xiii_lanczos_table
+#include "host_shaders/lanczos_table_ps.deko3d.h"
 #include "host_shaders/lanczos2_ps.deko3d.h"  // fnxf_xiii (2026-10-25): fnxf_xiii_renut_upscale_filter
 #include "host_shaders/upscale_l15_ps.deko3d.h"
 #include "host_shaders/fsr1_easu_ps.deko3d.h"  // fnxf_xiii (2026-10-25)
@@ -303,6 +312,13 @@ bool BuildPresentPipeline(VideoState &s) {
     desc.pixelShader = s.present_easu_ps.get();
     s.present_easu_pipeline = s.device->createGraphicsPipeline(desc);
   }
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_present_copy): optional too.
+  if (IsDeko3D())
+    s.present_copy_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(present_copy_ps), "present_copy_ps");
+  if (s.present_copy_ps) {
+    desc.pixelShader = s.present_copy_ps.get();
+    s.present_copy_pipeline = s.device->createGraphicsPipeline(desc);
+  }
 #endif
   return true;
 }
@@ -313,6 +329,10 @@ bool BuildDepthResolvePipelines(VideoState &s) {
   s.resolve_copy_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_copy_ps), "resolve_copy_ps");
   s.resolve_copy_ms_ps =
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_copy_ms_ps), "resolve_copy_ms_ps");  // fnxf_xiii
+#if defined(PLUME_DEKO3D)
+  if (IsDeko3D())  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_resolve_pairs): optional
+    s.resolve_pair_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_pair_ps), "resolve_pair_ps");
+#endif
 #if defined(PLUME_DEKO3D)
   // fnxf_xiii (2026-10-25, fnxf_xiii_renut_upscale_filter): optional; without them the game's own upscale shader draws.
   s.lanczos2_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(lanczos2_ps), "lanczos2_ps");
@@ -353,6 +373,60 @@ bool BuildDepthResolvePipelines(VideoState &s) {
       s.depth_resolve_float_pipeline[i]->setName(i ? "renut depth resolve, depth only (msaa)"
                                                    : "renut depth resolve, depth only");
   }
+#if defined(PLUME_DEKO3D)
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_shadow_words_direct): optional.
+  if (IsDeko3D()) {
+    s.depth_words_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(depth_words_ps), "depth_words_ps");
+    if (s.depth_words_ps) {
+      plume::RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = s.utility_layout.get();
+      desc.vertexShader = s.present_vs.get();
+      desc.pixelShader = s.depth_words_ps.get();
+      desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+      desc.cullMode = plume::RenderCullMode::NONE;
+      desc.renderTargetCount = 1;
+      desc.renderTargetFormat[0] = kDepthResolveWordsFormat;
+      desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+      desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+      s.depth_words_pipeline = s.device->createGraphicsPipeline(desc);
+      if (s.depth_words_pipeline)
+        s.depth_words_pipeline->setName("renut depth words");
+      if (s.resolve_copy_ps) {
+        desc.pixelShader = s.resolve_copy_ps.get();
+        desc.renderTargetFormat[0] = kDepthResolveFormat;
+        s.depth_float_pipeline = s.device->createGraphicsPipeline(desc);
+        if (s.depth_float_pipeline)
+          s.depth_float_pipeline->setName("renut depth, in place");
+        desc.renderTargetFormat[0] = kDepthResolveWordsFormat;
+        s.gather_check_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(shadow_gather_check_ps), "shadow_gather_check_ps");
+        if (s.gather_check_ps) {
+          desc.pixelShader = s.gather_check_ps.get();
+          s.gather_check_pipeline = s.device->createGraphicsPipeline(desc);
+          desc.pixelShader = s.resolve_copy_ps.get();
+        }
+        s.words_copy_pipeline = s.device->createGraphicsPipeline(desc);
+        if (s.words_copy_pipeline)
+          s.words_copy_pipeline->setName("renut depth words, copied");
+      }
+    }
+    // perf/exact-cpu (2026-12-31, fnxf_xiii_lanczos_table): optional.
+    s.lanczos2_table_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(lanczos2_table_ps), "lanczos2_table_ps");
+    s.lanczos_table_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(lanczos_table_ps), "lanczos_table_ps");
+    if (s.lanczos2_table_ps && s.lanczos_table_ps) {
+      plume::RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = s.utility_layout.get();
+      desc.vertexShader = s.present_vs.get();
+      desc.pixelShader = s.lanczos_table_ps.get();
+      desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+      desc.cullMode = plume::RenderCullMode::NONE;
+      desc.renderTargetCount = 1;
+      desc.renderTargetFormat[0] = plume::RenderFormat::R32G32B32A32_FLOAT;
+      desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+      desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+      s.lanczos_table_pipeline = s.device->createGraphicsPipeline(desc);
+    }
+  }
+#endif
   return true;
 }
 
@@ -568,6 +642,12 @@ public:
       render_thread::WaitScope wait;
       done_cv_.wait(lock, [&] { return working_ == 0 || working_ > ticket; });
     }
+  }
+
+  // Every range up to 'ticket' is clean already (never waits).
+  bool Done(uint64_t ticket) {
+    std::lock_guard lock(mutex_);
+    return (queue_.empty() || queue_.front().ticket > ticket) && (working_ == 0 || working_ > ticket);
   }
 
 private:
@@ -805,6 +885,27 @@ std::string LatencyTrimReport() {
 #endif
 }
 
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks): the 10 s [softkick] line (written by the render thread, read by
+// the reporting one): the points reached, the lists ended there, those that could not end for a vertex or texture fill
+// still to be read; and per side of the live comparison the frames and how long before the present their first piece
+// went out.
+struct SoftKickStats {
+  std::atomic<uint64_t> points{0}, cuts{0}, vertex_waits{0}, texture_waits{0}, cleaning{0};
+  std::atomic<uint64_t> frames[2]{}, lead_us[2]{};
+};
+SoftKickStats g_soft;
+bool SoftKicksNow() { return fnxf_xiii::renut_gpu::SoftKickMode() != 0 && !RexAbFlipped(kRexAbSoftKicks); }
+
+void NoteFrameLead(VideoState &s) {
+  if (fnxf_xiii::renut_gpu::SoftKickMode()) {
+    const int side = SoftKicksNow();
+    g_soft.frames[side].fetch_add(1, std::memory_order_relaxed);
+    if (s.frame_first_ns)
+      g_soft.lead_us[side].fetch_add((SteadyNs() - s.frame_first_ns) / 1000, std::memory_order_relaxed);
+  }
+  s.frame_first_ns = 0;
+}
+
 void WaitSlotLocked(VideoState &s, uint32_t slot) {
   if (!s.submitted[slot])
     return;
@@ -897,6 +998,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     // fnxf_xiii (2026-11-05, progressive submit): the frame's pieces, for fnxf_xiii_diag_vsync_timing.
     if (submit_start)
       s.frame_submit_ns += SteadyNs() - submit_start;
+    NoteFrameLead(s);  // perf/exact-cpu (2026-12-29)
     fnxf_xiii::frame_timing::NotePieces(g_presenting_swap, s.frame_pieces, s.frame_kicks, s.frame_draws,
                                         s.frame_draws - std::min(s.frame_draws, s.frame_draws_sent),
                                         double(s.frame_submit_ns) / 1e6);
@@ -1050,6 +1152,7 @@ void Video::BeginShutdown() {
     detail::WaitAllSubmitted(s);
   compile_notice::ShutdownLocked(s);  // fnxf_xiii (2026-10-22)
   achievement_popup::ShutdownLocked(s);  // fnxf_xiii (2026-10-23)
+  game_menu::ShutdownLocked(s);  // perf/exact-cpu (2026-12-31)
   fnxf_xiii::renut_gpu::BeforeDeviceDestroyed();  // fnxf_xiii: the pipeline cache's last save
 }
 
@@ -1106,34 +1209,9 @@ std::string Video::LatencyTrimReport() {
   return detail::LatencyTrimReport();  // atomics: no lock (the game thread's report)
 }
 
-void Video::KickLocked() {
-  const rtw::Scope rtw_kick(rtw::kKick);  // fnxf_xiii (2026-11-05, [rtwork])
-  auto &s = State();
-  if (!s.list_open || !IsDeko3D())
-    return;
+// The list ended at the last kick goes to the GPU.
+static void SubmitPendingListLocked(VideoState &s) {
   const uint32_t cur = s.frame;
-  ++s.frame_kicks;  // fnxf_xiii (2026-11-05, progressive submit)
-  // fnxf_xiii (2026-11-05, progressive submit): the render thread's time on the kick's submits.
-  struct KickTime {
-    VideoState &s;
-    uint64_t start;
-    ~KickTime() {
-      if (start)
-        s.frame_submit_ns += detail::SteadyNs() - start;
-    }
-  } kick_time{s, fnxf_xiii::frame_timing::On() ? detail::SteadyNs() : 0};
-#if defined(PLUME_DEKO3D)
-  // fnxf_xiii (2026-10-20): the frame before done? Seen at every kick (package 36i noted it only where a list went out
-  // at the next kick, so with fnxf_xiii_deko3d_eager_kicks "input -> GPU done" was seen later, not done later).
-  detail::NoteGpuDoneSeenLocked((cur + kFramesInFlight - 1) % kFramesInFlight, false);
-#endif
-  // The ring written up to this kick (its fills included) to the cleaner.
-  uint64_t ticket = 0;
-  if (detail::UseRingCleaner()) {
-    std::vector<UploadRing::Range> ranges;
-    s.uploads[cur].HandOff(ranges);
-    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges));
-  }
   // The list ended at the last kick: its memory is clean (its ranges were handed off then).
   if (s.pending_list) {
     if (detail::UseRingCleaner())
@@ -1162,17 +1240,19 @@ void Video::KickLocked() {
     detail::FirstGpuWorkLocked(cur);
     detail::NoteGpuDoneSeenLocked((cur + kFramesInFlight - 1) % kFramesInFlight, false);
 #endif
+    if (!s.frame_first_ns)
+      s.frame_first_ns = detail::SteadyNs();  // perf/exact-cpu (2026-12-29)
     s.pending_list = nullptr;
     s.frame_draws_sent += s.pending_draws;  // fnxf_xiii (2026-11-05, progressive submit)
     ++s.frame_pieces;
     fnxf_xiii::renut_gpu::CountKickSubmit(0);
   }
-  // The open list ends here when it holds enough draws (detail::PieceDraws); the frame goes on in a kick list of the
-  // slot.
+}
+
+// The open list ends, its memory handed off (the cleaner's 'ticket'); the frame goes on in a kick list of the slot.
+static void EndOpenListLocked(VideoState &s, uint64_t ticket) {
+  const uint32_t cur = s.frame;
   const bool eager = fnxf_xiii::renut_gpu::EagerKicksOn();
-  if (!fnxf_xiii::renut_gpu::KickSubmitOn() || s.list_draws < detail::PieceDraws(s) ||
-      s.kick_lists_used[cur] >= VideoState::kKickLists)
-    return;
   std::unique_ptr<plume::RenderCommandList> &next = s.kick_lists[cur][s.kick_lists_used[cur]];
   if (!next) {
     next = s.queue->createCommandList();
@@ -1190,6 +1270,12 @@ void Video::KickLocked() {
   s.slot_list[cur] = next.get();
   s.command_list = fnxf_xiii::renut_gpu::record::Wrap(next.get());
   s.command_list->begin();
+#if defined(PLUME_DEKO3D)
+  // perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks): the GPU may run the list just ended while the CPU still writes
+  // what this one reads, and a cache line can hold bytes of both: the GPU's caches are dropped before this list reads.
+  if (fnxf_xiii::renut_gpu::SoftKickMode())
+    plume::Deko3DFlushToMemory(next.get());
+#endif
   s.list_draws = 0;
   ++s.list_generation;
   detail::BeginListTiming(s);
@@ -1226,6 +1312,120 @@ void Video::KickLocked() {
     fnxf_xiii::renut_gpu::CountKickSubmit(0);
   }
 #endif
+}
+
+void Video::KickLocked() {
+  const rtw::Scope rtw_kick(rtw::kKick);  // fnxf_xiii (2026-11-05, [rtwork])
+  auto &s = State();
+  if (!s.list_open || !IsDeko3D())
+    return;
+  const uint32_t cur = s.frame;
+  ++s.frame_kicks;  // fnxf_xiii (2026-11-05, progressive submit)
+  // fnxf_xiii (2026-11-05, progressive submit): the render thread's time on the kick's submits.
+  struct KickTime {
+    VideoState &s;
+    uint64_t start;
+    ~KickTime() {
+      if (start)
+        s.frame_submit_ns += detail::SteadyNs() - start;
+    }
+  } kick_time{s, fnxf_xiii::frame_timing::On() ? detail::SteadyNs() : 0};
+#if defined(PLUME_DEKO3D)
+  // fnxf_xiii (2026-10-20): the frame before done? Seen at every kick (package 36i noted it only where a list went out
+  // at the next kick, so with fnxf_xiii_deko3d_eager_kicks "input -> GPU done" was seen later, not done later).
+  detail::NoteGpuDoneSeenLocked((cur + kFramesInFlight - 1) % kFramesInFlight, false);
+#endif
+  // The ring written up to this kick (its fills included) to the cleaner.
+  uint64_t ticket = 0;
+  if (detail::UseRingCleaner()) {
+    std::vector<UploadRing::Range> ranges;
+    s.uploads[cur].HandOff(ranges);
+    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges));
+  }
+  SubmitPendingListLocked(s);
+  // The open list ends here when it holds enough draws (detail::PieceDraws); the frame goes on in a kick list of the
+  // slot.
+  if (!fnxf_xiii::renut_gpu::KickSubmitOn() || s.list_draws < detail::PieceDraws(s) ||
+      s.kick_lists_used[cur] >= VideoState::kKickLists)
+    return;
+  EndOpenListLocked(s, ticket);
+}
+
+bool Video::SubmitForPresentLocked() {
+  auto &s = State();
+  const uint32_t cur = s.frame;
+  if (!s.list_open || !IsDeko3D() || s.kick_lists_used[cur] > VideoState::kKickLists)
+    return false;
+  detail::FinishRecordingLocked(s);
+  SubmitPendingListLocked(s);
+  uint64_t ticket = 0;
+  if (detail::UseRingCleaner()) {
+    std::vector<UploadRing::Range> ranges;
+    s.uploads[cur].HandOff(ranges);
+    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges));
+  }
+  const uint32_t used = s.kick_lists_used[cur];
+  EndOpenListLocked(s, ticket);
+  if (s.kick_lists_used[cur] == used)
+    return false;
+  SubmitPendingListLocked(s);
+  return true;
+}
+
+// perf/exact-cpu (2026-12-29, fnxf_xiii_deko3d_soft_kicks). The game's kicks also read the vertex, fetch and texture data its
+// draws use (FlushVertexFillsLocked): on the console the GPU starts on a draw at the kick at the soonest, so the bytes are
+// taken then and no sooner. Here nothing is read: a list ends only when no fill waits, so all its draws read is in place,
+// and nothing written later is part of it (the ring only grows). What the GPU runs, and on what data, is what it was;
+// only when it starts differs. (Mode 2 reads the fills now, to count those the game would still have changed.)
+void Video::SoftKickLocked() {
+  const int mode = fnxf_xiii::renut_gpu::SoftKickMode();
+  if (!mode || !detail::SoftKicksNow())
+    return;
+  auto &s = State();
+  if (!s.list_open || !IsDeko3D() || !fnxf_xiii::renut_gpu::KickSubmitOn() || !detail::UseRingCleaner())
+    return;
+  const uint32_t cur = s.frame;
+  detail::g_soft.points.fetch_add(1, std::memory_order_relaxed);
+  if (s.pending_list) {
+    // Its memory is still being cleaned: at the next one, rather than wait here.
+    if (!detail::RingCleaner::Instance().Done(s.pending_ticket)) {
+      detail::g_soft.cleaning.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    SubmitPendingListLocked(s);
+  }
+  if (s.list_draws < detail::PieceDraws(s) || s.kick_lists_used[cur] >= VideoState::kKickLists)
+    return;
+  if (TextureFillsWaitingLocked()) {
+    detail::g_soft.texture_waits.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (VertexFillsWaitingLocked()) {
+    detail::g_soft.vertex_waits.fetch_add(1, std::memory_order_relaxed);
+    if (mode != 2)
+      return;
+    ReadFillsEarlyLocked();
+  }
+  std::vector<UploadRing::Range> ranges;
+  s.uploads[cur].HandOff(ranges);
+  EndOpenListLocked(s, detail::RingCleaner::Instance().Enqueue(std::move(ranges)));
+  detail::g_soft.cuts.fetch_add(1, std::memory_order_relaxed);
+}
+
+std::string Video::SoftKickReport() {
+  if (!fnxf_xiii::renut_gpu::SoftKickMode())
+    return {};
+  auto &g = detail::g_soft;
+  auto take = [](std::atomic<uint64_t> &v) { return v.exchange(0, std::memory_order_relaxed); };
+  const SoftKickCounts early = TakeEarlyReadCounts();
+  const uint64_t on = take(g.frames[1]), off = take(g.frames[0]), lead_on = take(g.lead_us[1]), lead_off = take(g.lead_us[0]);
+  return fmt::format("on {} frames, first piece {:.2f} ms before the present; off {} frames, {:.2f} ms; {} resolves, {} lists "
+                     "ended, {} could not for a vertex fill, {} for a texture fill, {} times the list before was still being "
+                     "cleaned; read early {} ({:.2f} MB), changed by the kick {} ({:.2f} MB)",
+                     on, on ? double(lead_on) / 1000.0 / double(on) : 0.0, off,
+                     off ? double(lead_off) / 1000.0 / double(off) : 0.0, take(g.points), take(g.cuts),
+                     take(g.vertex_waits), take(g.texture_waits), take(g.cleaning), early.reads,
+                     double(early.bytes) / 1e6, early.changed, double(early.changed_bytes) / 1e6);
 }
 
 plume::RenderCommandList *Video::CommandListLocked() {
