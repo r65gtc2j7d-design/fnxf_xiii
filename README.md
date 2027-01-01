@@ -1,12 +1,20 @@
 # FNXF XIII
 Static Recompilation of FINAL FANTASY XIII for Nintendo Switch
 
-This is a modified copy of [recomp-nx/fnxf_xiii](https://github.com/recomp-nx/fnxf_xiii) 1.0.2, with performance work on top. Every change is in
-[IMPROVEMENTS.md](IMPROVEMENTS.md).
+**Performance version of [recomp-nx/fnxf_xiii](https://github.com/recomp-nx/fnxf_xiii) 1.0.2:** about twice the FPS in the chapter 1 fight, with the same
+picture settings. The port itself is the work of recomp-nx. The changes of this version were written by Claude (Anthropic's AI model) and tested on a real Switch.
 
-No game files are in this repository.
+> **Everything was tested in chapter 1 only, on one console.** Chapter 8 and other busy scenes still need checking.
 
-If you want to contribute, you can send me `fnxf_xiii_variants.txt`, `fnxf_xiii_uam_paths.txt`  `pipeline_list.txt` from `fnxf_xiii/shaders` folder after playing some part of game, the best would be if you would send it after finishing whole game.
+- [Gains](#performance)
+- [Recommended profiles](#recommended-profiles)
+- [Main optimizations](#main-optimizations)
+- [Every change, its option, how it was checked and its gain](IMPROVEMENTS.md)
+- [Building](#building)
+
+No game files and no built program are in this repository.
+
+To contribute to the original project, you can send its author `fnxf_xiii_variants.txt`, `fnxf_xiii_uam_paths.txt`  `pipeline_list.txt` from `fnxf_xiii/shaders` folder after playing some part of game, the best would be if you would send it after finishing whole game.
 
 ## Additions over the Xbox 360 release
 
@@ -37,12 +45,13 @@ Added by this version:
 Measured in chapter 1 only, on one console, at standard handheld clocks (1020 MHz CPU, 460 MHz GPU, memory at 1600 MHz on that console), 1024x576,
 MSAA 2x, Lanczos, no FPS limit:
 
-| | All options off (close to 1.0.2) | This version |
-|---|---|---|
-| Fight | 24.1 FPS | 47.5 FPS |
-| Corridor | 37.5 FPS | 60 FPS (the limit) |
+| | Original options | This version | |
+|---|---|---|---|
+| Fight, average | 24.1 FPS | 47.5 FPS | x1.97 |
+| Fight, 1 % low | 16.1 FPS | 35.0 FPS | x2.2 |
+| Corridor | 37.5 FPS | 60 FPS (the limit) | at least x1.6 |
 
-At 1280x720 with the 30 FPS limit, chapter 1 holds 30 FPS. Chapter 8, the most demanding part of the game, was not measured.
+"Original options" is the first build of this version with every new option off. It is close to 1.0.2, but the released 1.0.2 was not measured with the same tool.
 
 The right column uses the fourth core and the sound updates on another core, both off by default (together +8.6 % in the fight, measured on an
 earlier version: 37.4 to 40.6 FPS). They need a launcher whose NPDM allows cores 0 to 3, and these lines in `/switch/fnxf_xiii/fnxf_xiii.toml`:
@@ -52,6 +61,29 @@ switch_audio_thread_cores = 8
 switch_guest_thread_cores = "829E0338:4,82795650:E,82793F78:F"
 fnxf_xiii_job_split = true
 ```
+
+### Recommended profiles
+
+Both in handheld mode at 1280x720, MSAA 2x, dynamic resolution off, without overclock, with the fourth core:
+
+| Profile | Settings | Measured in chapter 1 |
+|---|---|---|
+| **Stable 30 FPS** | frame interval 2, frame generation off | 30 FPS held, about 23.6 ms of GPU time per image in fights (the limit is 33.3) |
+| **60 images shown per second** | frame interval 2, frame generation on | 30 FPS computed and 60 images shown, 29 to 30 ms of GPU time in fights |
+
+With frame generation the game still computes 30 images per second, and about 17 ms of delay is added (estimated). In fights about 5 % of the images go
+over the GPU limit, so some judder remains when the camera turns fast or a fight starts.
+
+### Main optimizations
+
+- **Recompiled code:** arguments and vector registers kept in registers, the game's constants built into the code, fewer floating-point mode changes, the game's own prefetches restored, new PGO profiles
+- **Native code:** fight maths (animation, bones, ray against box), task queue, effect queue, scene drawing loops, game locks
+- **Threads:** core 0 lent to the helper threads while the main thread waits, lighter event waits, optional fourth core
+- **Audio:** faster mixing and reverb, a cache of decoded sounds
+- **GPU:** compressed MSAA targets, shadow cascades drawn straight into the texture the game reads, fewer depth and MSAA copies
+- **Stalls:** the render thread no longer reads the SD card every second
+
+Resolution, MSAA, shadows, draw distance, effects and game speed are unchanged. Options that are not proven identical are off by default.
 
 ## Required game files
 
